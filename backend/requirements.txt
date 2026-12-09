@@ -5,4 +5,5 @@ python-engineio>=4.14.0
 python-socketio>=5.17.0
 simple-websocket>=1.1.0
 spotdl==4.6.0
-yt-dlp>=2026.10.21
+yt-dlp>=2026.12.6
+yt-dlp-ejs>=0.9.0
