@@ -42,6 +42,8 @@
             "summary_other": "{{count}} songs failed",
             "reasons": {
                 "not_found": "Not found",
+                "bot_blocked": "Temporarily blocked by YouTube",
+                "rate_limited": "Rate limited",
                 "download_failed": "Download failed",
                 "conversion_failed": "Conversion failed",
                 "metadata_failed": "Metadata unavailable"

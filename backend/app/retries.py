@@ -7,17 +7,22 @@ download failed, and the app only passes one provider. So each failed
 track gets one more attempt with the same provider and then one attempt
 per fallback provider.
 """
+import copy
+import dataclasses
 import os
 import re
 
 from spotdl.download.downloader import AUDIO_PROVIDERS
 
-# youtube-music first because it matches songs best. soundcloud is a
-# different source entirely and skips 30-second previews. youtube comes last
-# because its search is slow on the server. bandcamp is left out because
-# its search fails in spotDL 4.6.0 (KeyError 'view_count').
-DEFAULT_FALLBACK_PROVIDERS = ('youtube-music', 'soundcloud', 'youtube')
+from app.config import ytdlp_cli_args
+
+# youtube-music first because it matches songs best. youtube comes second
+# because mainstream tracks are much more likely to exist there than on
+# SoundCloud (which often only has 30-second Go+ previews). bandcamp is left
+# out because its search fails in spotDL 4.6.0 (KeyError 'view_count').
+DEFAULT_FALLBACK_PROVIDERS = ('youtube-music', 'youtube', 'soundcloud')
 DEFAULT_RETRY_DELAY_SECONDS = 3.0
+MAX_RETRY_BACKOFF_SECONDS = 60.0
 # A fallback attempt can take about a minute per song (youtube search is
 # slow on the server), so a playlist where most songs fail would run into
 # the one-hour job timeout. Only this many songs get the fallback attempts.
@@ -27,6 +32,8 @@ FAILED_TRACKS_FILE = 'failed-songs.txt'
 
 REASON_TEXT = {
     'not_found': 'Not found',
+    'bot_blocked': 'Blocked by YouTube',
+    'rate_limited': 'Rate limited',
     'download_failed': 'Download failed',
     'conversion_failed': 'Conversion failed',
     'metadata_failed': 'Metadata unavailable',
@@ -63,6 +70,15 @@ def retry_delay(env=None):
         return DEFAULT_RETRY_DELAY_SECONDS
 
 
+def retry_backoff_delay(attempt, base_delay=None, env=None):
+    """Exponential backoff delay in seconds for 1-based retry round ``attempt``."""
+    base = retry_delay(env) if base_delay is None else max(0.0, float(base_delay))
+    if base <= 0:
+        return 0.0
+    exponent = max(0, int(attempt) - 1)
+    return min(base * (2 ** exponent), MAX_RETRY_BACKOFF_SECONDS)
+
+
 def fallback_song_limit(env=None):
     env = os.environ if env is None else env
     try:
@@ -71,16 +87,85 @@ def fallback_song_limit(env=None):
         return DEFAULT_FALLBACK_SONG_LIMIT
 
 
+_BOT_BLOCK_RE = re.compile(
+    r"sign in to confirm|not a bot|confirm you['’]re not a bot|cookies-from-browser",
+    re.IGNORECASE,
+)
+_RATE_LIMIT_RE = re.compile(
+    r"\b429\b|too many requests|rate[- ]limit|http error 403",
+    re.IGNORECASE,
+)
+
+
 def classify_error(text):
     """Map one of spotDL's error strings to a short reason code for the UI."""
     text = text or ''
     if 'LookupError' in text or 'No results found' in text:
         return 'not_found'
+    if _BOT_BLOCK_RE.search(text):
+        return 'bot_blocked'
+    if _RATE_LIMIT_RE.search(text):
+        return 'rate_limited'
     if 'FFmpegError' in text:
         return 'conversion_failed'
     if 'MetadataError' in text or 'reinitializ' in text or 'missing required fields' in text:
         return 'metadata_failed'
     return 'download_failed'
+
+
+_LOOKUP_PAREN_SUFFIX_RE = re.compile(
+    r"\s*[\(\[]"
+    r"(?:"
+    r"(?:from\s+[\"“”']?.*?[\"“”']?\s*(?:soundtrack|motion picture|original.*)?)"
+    r"|(?:original\s+motion\s+picture\s+soundtrack)"
+    r"|(?:(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?(?:\s+version)?)"
+    r"|(?:radio\s+edit|single\s+version|album\s+version|deluxe(?:\s+edition)?|bonus\s+track|explicit|mono|stereo)"
+    r")"
+    r"[\)\]]",
+    re.IGNORECASE,
+)
+_LOOKUP_DASH_SUFFIX_RE = re.compile(
+    r"\s+-\s+(?:"
+    r"(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?(?:\s+version)?"
+    r"|radio\s+edit|single\s+version|album\s+version|deluxe(?:\s+edition)?|bonus\s+track|mono|stereo"
+    r"|from\s+.*$"
+    r")\s*$",
+    re.IGNORECASE,
+)
+
+
+def clean_lookup_title(title):
+    """Strip Remaster/Soundtrack/Edition suffixes that often break audio search."""
+    if not title:
+        return title
+    cleaned = str(title)
+    # Run iteratively in case a song has multiple trailing tags.
+    for _ in range(3):
+        updated = _LOOKUP_PAREN_SUFFIX_RE.sub('', cleaned)
+        updated = _LOOKUP_DASH_SUFFIX_RE.sub('', updated)
+        updated = re.sub(r'\s{2,}', ' ', updated).strip(' -')
+        if updated == cleaned:
+            break
+        cleaned = updated
+    return cleaned or str(title).strip()
+
+
+def relaxed_song(song):
+    """Return a copy of ``song`` with a cleaned title for a relaxed lookup fallback."""
+    name = getattr(song, 'name', None)
+    if not name:
+        return song
+    cleaned = clean_lookup_title(name)
+    if not cleaned or cleaned == name:
+        return song
+    if dataclasses.is_dataclass(song):
+        return dataclasses.replace(song, name=cleaned)
+    clone = copy.copy(song)
+    clone.name = cleaned
+    artist = getattr(clone, 'artist', None)
+    if artist and hasattr(clone, 'display_name'):
+        clone.display_name = f"{artist} - {cleaned}"
+    return clone
 
 
 # Kept short so the card and failed-songs.txt stay readable.
@@ -176,13 +261,14 @@ def use_provider(downloader, name):
     """
     settings = downloader.settings
     settings['audio_providers'] = [name]
+    yt_dlp_args = settings.get('yt_dlp_args') or ytdlp_cli_args()
     downloader.audio_providers = [
         AUDIO_PROVIDERS[name](
             output_format=settings['format'],
-            cookie_file=settings['cookie_file'],
-            search_query=settings['search_query'],
-            filter_results=settings['filter_results'],
-            yt_dlp_args=settings['yt_dlp_args'],
+            cookie_file=settings.get('cookie_file'),
+            search_query=settings.get('search_query'),
+            filter_results=settings.get('filter_results', True),
+            yt_dlp_args=yt_dlp_args,
         )
     ]
 

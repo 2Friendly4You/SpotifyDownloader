@@ -4,12 +4,21 @@ import zipfile
 import pytest
 
 from app import downloads
-from app.config import MUSIC_DIR
+from app.config import (
+    MUSIC_DIR,
+    spotdl_threads,
+    ytdlp_cli_args,
+    ytdlp_extractor_args,
+    ytdlp_python_opts,
+)
 from app.retries import (
     classify_error,
+    clean_lookup_title,
     describe_exception,
     failed_tracks_text,
     fallback_providers,
+    relaxed_song,
+    retry_backoff_delay,
     retry_plan,
     short_error,
 )
@@ -92,17 +101,21 @@ def _quiet(monkeypatch):
 
 
 def test_fallbacks_skip_the_primary_and_unknown_names():
-    assert fallback_providers("youtube-music", {}) == ["soundcloud", "youtube"]
+    assert fallback_providers("youtube-music", {}) == ["youtube", "soundcloud"]
     assert fallback_providers("soundcloud", {}) == ["youtube-music", "youtube"]
     env = {"AUDIO_PROVIDER_FALLBACKS": "youtube, nope, youtube-music, youtube"}
     assert fallback_providers("youtube-music", env) == ["youtube"]
     assert fallback_providers("youtube-music", {"AUDIO_PROVIDER_FALLBACKS": ""}) == []
-    assert retry_plan("youtube-music", {}) == ["youtube-music", "soundcloud", "youtube"]
+    assert retry_plan("youtube-music", {}) == ["youtube-music", "youtube", "soundcloud"]
 
 
 def test_errors_become_short_reasons():
     assert classify_error("x - LookupError: No results found for song: A - B") == "not_found"
     assert classify_error("x - AudioProviderError: YT-DLP download error - url") == "download_failed"
+    assert classify_error("ERROR: [youtube] abc: Sign in to confirm you're not a bot.") == "bot_blocked"
+    assert classify_error("ERROR: [youtube] abc: Sign in to confirm you’re not a bot.") == "bot_blocked"
+    assert classify_error("HTTP Error 429: Too Many Requests") == "rate_limited"
+    assert classify_error("HTTP Error 403: Forbidden") == "rate_limited"
     assert classify_error("x - FFmpegError: failed") == "conversion_failed"
     assert classify_error("Error occurred while reinitializing song: boom") == "metadata_failed"
     assert classify_error(None) == "download_failed"
@@ -125,7 +138,7 @@ def test_a_song_falls_back_to_another_provider():
     succeeded, failures = downloads.download_with_retries(downloader, [FakeSong("a")], "youtube-music", progress)
     assert len(succeeded) == 1
     assert failures == []
-    assert [provider for provider, _ in downloader.calls] == ["youtube-music", "youtube-music", "soundcloud"]
+    assert [provider for provider, _ in downloader.calls] == ["youtube-music", "youtube-music", "youtube", "soundcloud"]
 
 
 def test_a_song_that_fails_everywhere_keeps_the_reason_from_the_users_provider():
@@ -144,7 +157,7 @@ def test_a_song_that_fails_everywhere_keeps_the_reason_from_the_users_provider()
         "error": "LookupError: No results found for song: Artist - Lost",
     }]
     assert [provider for provider, _ in downloader.calls] == [
-        "youtube-music", "youtube-music", "soundcloud", "youtube",
+        "youtube-music", "youtube-music", "youtube", "soundcloud", "youtube",
     ]
 
 
@@ -252,8 +265,8 @@ def test_only_a_limited_number_of_songs_get_fallback_attempts(monkeypatch):
     assert downloader.calls == [
         ("youtube-music", ["A", "B"]),
         ("youtube-music", ["A", "B"]),
-        ("soundcloud", ["A"]),
         ("youtube", ["A"]),
+        ("soundcloud", ["A"]),
     ]
     assert sorted(track["title"] for track in failures) == ["Artist - A", "Artist - B"]
     download_state.release("job")
@@ -362,3 +375,117 @@ def test_copy_folders_survive_spotdl_cleaning_the_output_path():
     path = create_file_name(song=song, template=template, file_extension="mp3")
     assert os.path.basename(os.path.dirname(str(path))) == f"{downloads.COPY_FOLDER_PREFIX}2"
     os.remove(os.path.join(MUSIC_DIR, "retry-job.zip"))
+
+
+def test_exponential_backoff_delays_and_cap():
+    assert retry_backoff_delay(1, base_delay=3.0) == 3.0
+    assert retry_backoff_delay(2, base_delay=3.0) == 6.0
+    assert retry_backoff_delay(3, base_delay=3.0) == 12.0
+    assert retry_backoff_delay(4, base_delay=3.0) == 24.0
+    assert retry_backoff_delay(6, base_delay=3.0) == 60.0
+    assert retry_backoff_delay(1, base_delay=0.0) == 0.0
+
+
+def test_download_with_retries_uses_exponential_backoff(monkeypatch):
+    monkeypatch.setenv("RETRY_DELAY_SECONDS", "3")
+    slept = []
+    downloader = FakeDownloader("youtube-music", {})
+    progress = downloads.SpotdlProgress("job")
+    downloads.download_with_retries(
+        downloader, [FakeSong("a")], "youtube-music", progress, sleep=slept.append
+    )
+    assert slept == [3.0, 6.0, 12.0]
+    download_state.release("job")
+
+
+def test_clean_lookup_title_strips_remaster_and_soundtrack_suffixes():
+    assert clean_lookup_title("Happy Xmas (War Is Over) - Remastered 2010") == "Happy Xmas (War Is Over)"
+    assert clean_lookup_title("Please Come Home for Christmas - 2013 Remaster") == "Please Come Home for Christmas"
+    assert clean_lookup_title('Carol of the Bells (From "Home Alone" Soundtrack)') == "Carol of the Bells"
+    assert clean_lookup_title("Song Name (Radio Edit) [Explicit]") == "Song Name"
+    assert clean_lookup_title("Normal Song") == "Normal Song"
+
+
+def test_not_found_song_recovers_in_relaxed_lookup_round():
+    class RelaxedDownloader(FakeDownloader):
+        def download_multiple_songs(self, songs):
+            provider = self.settings["audio_providers"][0]
+            filter_results = self.settings.get("filter_results", True)
+            self.calls.append((provider, filter_results, [s.name for s in songs]))
+            results = []
+            for song in songs:
+                if filter_results is False and song.name == "Happy Xmas (War Is Over)":
+                    results.append((song, "/tmp/recovered.mp3"))
+                else:
+                    self.errors.append(f"{song.url} - LookupError: No results found for song: {song.display_name}")
+                    results.append((song, None))
+            return results
+
+    song = FakeSong("lennon", name="Happy Xmas (War Is Over) - Remastered 2010", artists=["John Lennon"])
+    downloader = RelaxedDownloader("youtube-music", {})
+    downloader.settings["filter_results"] = True
+    progress = downloads.SpotdlProgress("job")
+    succeeded, failures = downloads.download_with_retries(downloader, [song], "youtube-music", progress)
+
+    assert len(succeeded) == 1
+    assert succeeded[0][0] is song
+    assert failures == []
+    assert downloader.calls[-1] == ("youtube", False, ["Happy Xmas (War Is Over)"])
+    assert downloader.settings["filter_results"] is True
+    download_state.release("job")
+
+
+def test_fallback_bot_block_upgrades_generic_primary_reason():
+    class BotBlockingDownloader(FakeDownloader):
+        def download_multiple_songs(self, songs):
+            provider = self.settings["audio_providers"][0]
+            self.calls.append((provider, [s.name for s in songs]))
+            for song in songs:
+                if provider == "youtube":
+                    self.errors.append(
+                        f"{song.url} - AudioProviderError: ERROR: [youtube] xyz: Sign in to confirm you're not a bot."
+                    )
+                else:
+                    self.errors.append(f"{song.url} - AudioProviderError: YT-DLP download error - url")
+            return [(song, None) for song in songs]
+
+    downloader = BotBlockingDownloader("youtube-music", {})
+    progress = downloads.SpotdlProgress("job")
+    _, failures = downloads.download_with_retries(downloader, [FakeSong("blocked")], "youtube-music", progress)
+    assert failures[0]["reason"] == "bot_blocked"
+    assert "Sign in to confirm" in failures[0]["error"]
+    download_state.release("job")
+
+
+def test_ytdlp_and_thread_config_helpers():
+    assert spotdl_threads({}) == 2
+    assert spotdl_threads({"SPOTDL_THREADS": "4"}) == 4
+    assert spotdl_threads({"SPOTDL_THREADS": "0"}) == 1
+
+    env_with_pot = {
+        "YTDLP_POT_PROVIDER_URL": "http://bgutil-provider:4416",
+        "YTDLP_SLEEP_REQUESTS": "1.5",
+        "YTDLP_RETRIES": "4",
+        "YTDLP_SOCKET_TIMEOUT": "25",
+    }
+    assert ytdlp_extractor_args(env_with_pot) == {
+        "youtubepot-bgutilhttp": {"base_url": ["http://bgutil-provider:4416"]}
+    }
+    cli = ytdlp_cli_args(env_with_pot)
+    assert "--extractor-args youtubepot-bgutilhttp:base_url=http://bgutil-provider:4416" in cli
+    assert "--sleep-requests 1.5" in cli
+    assert "--retries 4" in cli
+    assert "--socket-timeout 25" in cli
+
+    opts = ytdlp_python_opts(env_with_pot)
+    assert opts["retries"] == 4
+    assert opts["sleep_interval_requests"] == 1.5
+    assert opts["socket_timeout"] == 25.0
+    assert opts["extractor_args"] == {"youtubepot-bgutilhttp": {"base_url": ["http://bgutil-provider:4416"]}}
+
+    env_disabled = {"YTDLP_POT_PROVIDER_URL": "", "YTDLP_SLEEP_REQUESTS": "0", "YTDLP_SOCKET_TIMEOUT": "0"}
+    assert ytdlp_extractor_args(env_disabled) == {}
+    assert "--extractor-args" not in ytdlp_cli_args(env_disabled)
+    assert "extractor_args" not in ytdlp_python_opts(env_disabled)
+    assert "sleep_interval_requests" not in ytdlp_python_opts(env_disabled)
+    assert relaxed_song(FakeSong("a", name="Plain")).name == "Plain"

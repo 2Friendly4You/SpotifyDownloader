@@ -18,18 +18,21 @@ from spotdl.utils.spotify import SpotifyClient, SpotifyError
 
 from app import cancellation, history
 from app.cancellation import JobCancelled
-from app.config import MUSIC_DIR
+from app.config import MUSIC_DIR, spotdl_threads, ytdlp_cli_args, ytdlp_python_opts
 from app.extensions import socketio
 from app.progress import EtaEstimator, SongProgress, ThroughputEta, round_eta
 from app.retries import (
     FAILED_TRACKS_FILE,
     MAX_FAILED_TRACKS,
+    classify_error,
     describe_exception,
     errors_by_url,
     failed_tracks_text,
     failure_entry,
     fallback_song_limit,
     reasons_by_url,
+    relaxed_song,
+    retry_backoff_delay,
     retry_delay,
     retry_plan,
     use_provider,
@@ -44,7 +47,6 @@ _spotify_init_lock = threading.Lock()
 # song's metadata, 5-95 % for the downloads and the rest for packaging.
 SEARCH_LIST_PERCENT = 1.0
 SEARCH_DONE_PERCENT = 5.0
-SPOTDL_THREADS = 4
 # Song lookups go to Spotify's web player API, which turns away bursts of
 # requests (three per song). Two at a time is gentler than the download threads.
 METADATA_THREADS = 2
@@ -467,18 +469,26 @@ def download_with_retries(downloader, songs, primary, progress, sleep=time.sleep
     failed = [song for song, path in results if not path]
     reasons = reasons_by_url(downloader.errors[errors_before:], failed)
     details = errors_by_url(downloader.errors[errors_before:], failed)
-    details.update({url: text for url, text in causes.items() if text})
+    for url, text in causes.items():
+        if text:
+            details[url] = text
+            cause_reason = classify_error(text)
+            if cause_reason != 'download_failed' or url not in reasons:
+                reasons[url] = cause_reason
 
     delay = retry_delay()
     limit = fallback_song_limit()
+    attempt = 0
     for provider in retry_plan(primary):
         batch, skipped = (failed, []) if provider == primary else (failed[:limit], failed[limit:])
         if not batch:
             break
         check_cancelled(progress.unique_id)
+        attempt += 1
         _logger().info("Retrying %d failed songs with %s", len(batch), provider)
-        if delay:
-            sleep(delay)
+        wait = retry_backoff_delay(attempt, base_delay=delay)
+        if wait:
+            sleep(wait)
         use_provider(downloader, provider)
         causes = {}
         attach_spotdl_progress(downloader, progress, causes)
@@ -488,10 +498,68 @@ def download_with_retries(downloader, songs, primary, progress, sleep=time.sleep
         check_cancelled(progress.unique_id)
         failed = [song for song, path in results if not path] + skipped
         succeeded.extend((song, path) for song, path in results if path)
+        round_reasons = reasons_by_url(downloader.errors[errors_before:], failed)
+        round_details = errors_by_url(downloader.errors[errors_before:], failed)
+        for url, text in causes.items():
+            if text:
+                round_details[url] = text
+                cause_reason = classify_error(text)
+                if cause_reason != 'download_failed' or url not in round_reasons:
+                    round_reasons[url] = cause_reason
         if provider == primary:
-            reasons.update(reasons_by_url(downloader.errors[errors_before:], failed))
-            details.update(errors_by_url(downloader.errors[errors_before:], failed))
-            details.update({url: text for url, text in causes.items() if text})
+            reasons.update(round_reasons)
+            details.update(round_details)
+        else:
+            # Upgrade a generic primary failure when a fallback reveals a bot block or rate limit.
+            for url, reason in round_reasons.items():
+                if reason in ('bot_blocked', 'rate_limited') and reasons.get(url, 'download_failed') == 'download_failed':
+                    reasons[url] = reason
+                    if round_details.get(url):
+                        details[url] = round_details[url]
+
+    # One final relaxed lookup round for tracks that failed with LookupError:
+    # strip Remaster/Soundtrack suffixes and turn off strict result filtering.
+    not_found = [song for song in failed if reasons.get(song.url) == 'not_found']
+    relaxed_batch = not_found[:limit]
+    if relaxed_batch:
+        check_cancelled(progress.unique_id)
+        relaxed_provider = 'youtube' if primary != 'youtube' else 'youtube-music'
+        attempt += 1
+        _logger().info(
+            "Retrying %d not-found songs with relaxed search on %s", len(relaxed_batch), relaxed_provider
+        )
+        wait = retry_backoff_delay(attempt, base_delay=delay)
+        if wait:
+            sleep(wait)
+        previous_filter = downloader.settings.get('filter_results', True)
+        had_filter = 'filter_results' in downloader.settings
+        downloader.settings['filter_results'] = False
+        try:
+            use_provider(downloader, relaxed_provider)
+            causes = {}
+            attach_spotdl_progress(downloader, progress, causes)
+            progress.retrying(len(relaxed_batch))
+            originals = {}
+            relaxed_songs = []
+            for song in relaxed_batch:
+                candidate = relaxed_song(song)
+                originals[id(candidate)] = song
+                relaxed_songs.append(candidate)
+            results = download_batch(downloader, relaxed_songs, slots, copies)
+            check_cancelled(progress.unique_id)
+            recovered = set()
+            for candidate, path in results:
+                original = originals.get(id(candidate), candidate)
+                if path:
+                    succeeded.append((original, path))
+                    recovered.add(id(original))
+            if recovered:
+                failed = [song for song in failed if id(song) not in recovered]
+        finally:
+            if had_filter:
+                downloader.settings['filter_results'] = previous_filter
+            else:
+                downloader.settings.pop('filter_results', None)
 
     failures = [
         failure_entry(song, reasons.get(song.url, 'download_failed'), details.get(song.url))
@@ -620,7 +688,8 @@ def run_spotdl(unique_id, search_query, audio_format, lyrics_format, output_form
     download_folder = os.path.join(MUSIC_DIR, unique_id)
     os.makedirs(download_folder, exist_ok=True)
     downloader = None
-    progress = SpotdlProgress(unique_id, workers=SPOTDL_THREADS)
+    threads = spotdl_threads()
+    progress = SpotdlProgress(unique_id, workers=threads)
     progress.searching()
     # Free-text searches are named after the query right away; links get
     # their playlist, album or song name once spotDL has looked them up.
@@ -633,9 +702,10 @@ def run_spotdl(unique_id, search_query, audio_format, lyrics_format, output_form
             "lyrics_providers": [lyrics_format] if lyrics_format else [],
             "format": output_format,
             "output": os.path.join(download_folder, "{artists} - {title}.{output-ext}"),
-            "threads": SPOTDL_THREADS,
+            "threads": threads,
             "bitrate": "auto",
             "simple_tui": True,
+            "yt_dlp_args": ytdlp_cli_args(),
         })
         cancellation.register(unique_id, cancellation.loop_stopper(downloader.loop))
         check_cancelled(unique_id)
@@ -662,7 +732,12 @@ def run_spotdl(unique_id, search_query, audio_format, lyrics_format, output_form
             return
 
         if failed_tracks:
-            _logger().warning("%d tracks failed for %s: %s", len(failed_tracks), unique_id, downloader.errors)
+            summary = [
+                f"{track['title']} ({track['reason']})"
+                + (f": {track['error']}" if track.get('error') else "")
+                for track in failed_tracks
+            ]
+            _logger().warning("%d tracks failed for %s: %s", len(failed_tracks), unique_id, summary)
             with open(os.path.join(download_folder, FAILED_TRACKS_FILE), 'w', encoding='utf-8') as handle:
                 handle.write(failed_tracks_text(failed_tracks))
 
@@ -719,6 +794,7 @@ def download_from_youtube(unique_id, url, output_format):
         'progress_hooks': [lambda data: youtube_progress_hook(unique_id, data, eta)],
         'postprocessor_hooks': [lambda data: youtube_postprocessor_hook(unique_id, data)],
     }
+    ydl_opts.update(ytdlp_python_opts())
 
     report_progress(unique_id, 0, 'Downloading', force=True)
 
@@ -815,7 +891,12 @@ def start_promoted_jobs(jobs):
 def expire_download_state():
     timed_out, promoted = download_state.expire_stale()
     for unique_id in timed_out:
-        _logger().error("Download %s timed out and released its concurrency slot", unique_id)
+        killed = cancellation.stop(unique_id)
+        _logger().error(
+            "Download %s timed out and released its concurrency slot (stopped processes: %s)",
+            unique_id,
+            killed or 'none',
+        )
         history.finished(unique_id, 'failed', message='Download timed out.')
         socketio.emit('download_failed', {
             'unique_id': unique_id,

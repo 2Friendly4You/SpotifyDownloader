@@ -167,3 +167,18 @@ def test_a_cancel_that_arrives_after_packaging_still_removes_the_zip(monkeypatch
     assert not os.path.exists(folder)
     assert client.get("/api/status/late-job").status_code == 404
     assert events[-1] == ("download_cancelled", {"unique_id": "late-job"})
+
+
+def test_expire_download_state_stops_timed_out_jobs(monkeypatch, events):
+    stopped = []
+    monkeypatch.setattr(cancellation, "stop", lambda unique_id: stopped.append(unique_id) or [])
+    monkeypatch.setattr(download_state, "expire_stale", lambda: (["hung-job"], []))
+
+    downloads.expire_download_state()
+
+    assert stopped == ["hung-job"]
+    assert ("download_failed", {
+        "unique_id": "hung-job",
+        "message": "Download timed out.",
+        "zip_url": None,
+    }) in events

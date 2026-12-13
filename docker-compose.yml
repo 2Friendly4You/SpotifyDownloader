@@ -1,10 +1,18 @@
 services:
+  bgutil-provider:
+    image: brainicism/bgutil-ytdlp-pot-provider:latest
+    container_name: spotifydownloader-pot-provider
+    init: true
+    restart: unless-stopped
+
   spotifydownloader-app:
     build:
       context: ./backend
     container_name: spotifydownloader-app
     expose:
       - "5000"
+    depends_on:
+      - bgutil-provider
     volumes:
       - ./music:/var/www/SpotifyDownloader:rw
       - ./data:/app/data
@@ -19,9 +27,15 @@ services:
       - MAX_MUSIC_DIR_SIZE_MB=${MAX_MUSIC_DIR_SIZE_MB:-0}
       - CLEANUP_TARGET_PERCENTAGE=${CLEANUP_TARGET_PERCENTAGE:-90}
       - SIZE_CHECK_INTERVAL=${SIZE_CHECK_INTERVAL:-3600}
-      - AUDIO_PROVIDER_FALLBACKS=${AUDIO_PROVIDER_FALLBACKS:-youtube-music,soundcloud,youtube}
+      - SPOTDL_THREADS=${SPOTDL_THREADS:-2}
+      - AUDIO_PROVIDER_FALLBACKS=${AUDIO_PROVIDER_FALLBACKS:-youtube-music,youtube,soundcloud}
       - FALLBACK_SONG_LIMIT=${FALLBACK_SONG_LIMIT:-30}
       - RETRY_DELAY_SECONDS=${RETRY_DELAY_SECONDS:-3}
+      - YTDLP_POT_PROVIDER_URL=${YTDLP_POT_PROVIDER_URL:-http://bgutil-provider:4416}
+      - YTDLP_SLEEP_REQUESTS=${YTDLP_SLEEP_REQUESTS:-1}
+      - YTDLP_RETRIES=${YTDLP_RETRIES:-3}
+      - YTDLP_SOCKET_TIMEOUT=${YTDLP_SOCKET_TIMEOUT:-30}
+      - YTDLP_EXTRA_ARGS=${YTDLP_EXTRA_ARGS:-}
     restart: unless-stopped
 
   spotifydownloader-nginx:
