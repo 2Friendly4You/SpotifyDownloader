@@ -12,7 +12,6 @@ const AUDIO_PROVIDERS = [
   { value: "youtube-music", label: "YouTube Music" },
   { value: "youtube", label: "YouTube" },
   { value: "soundcloud", label: "SoundCloud" },
-  { value: "bandcamp", label: "Bandcamp" },
   { value: "piped", label: "Piped" },
 ];
 

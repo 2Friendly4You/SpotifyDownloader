@@ -8,6 +8,8 @@ import type { DownloadRequest, FailedTrack, RequestStatus, SearchPayload } from 
 import { serverMessage } from "./serverMessages";
 
 const STORAGE_KEY = "userDownloads";
+const ACTIVE_POLL_MS = 15_000;
+const DISCONNECTED_POLL_MS = 5_000;
 
 type StatusResponse = {
   status?: RequestStatus | "not_found";
@@ -103,6 +105,7 @@ export function DownloadsProvider({ children }: { children: ReactNode }) {
   const { notify } = useNotification();
   const [requests, setRequests] = useState<DownloadRequest[]>(() => loadStoredRequests());
   const [downloadCount, setDownloadCount] = useState(0);
+  const [socketConnected, setSocketConnected] = useState(false);
 
   const updateRequests = useCallback((updater: (current: DownloadRequest[]) => DownloadRequest[]) => {
     setRequests((current) => {
@@ -182,9 +185,25 @@ export function DownloadsProvider({ children }: { children: ReactNode }) {
     persistRequests(sorted);
   }, []);
 
+  const hasActiveRequests = useMemo(
+    () => requests.some((item) => item.status === "pending" || item.status === "queued"),
+    [requests]
+  );
+
   useEffect(() => {
     refreshStored();
   }, [refreshStored]);
+
+  useEffect(() => {
+    if (!hasActiveRequests && (socketConnected || requests.length === 0)) {
+      return undefined;
+    }
+    const intervalMs = socketConnected ? ACTIVE_POLL_MS : DISCONNECTED_POLL_MS;
+    const timer = window.setInterval(() => {
+      void refreshStored();
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [hasActiveRequests, refreshStored, requests.length, socketConnected]);
 
   useEffect(() => {
     const socket: Socket = io({
@@ -194,7 +213,16 @@ export function DownloadsProvider({ children }: { children: ReactNode }) {
     });
 
     socket.on("connect", () => {
+      setSocketConnected(true);
       refreshStored();
+    });
+
+    socket.on("disconnect", () => {
+      setSocketConnected(false);
+    });
+
+    socket.on("connect_error", () => {
+      setSocketConnected(false);
     });
 
     socket.on("download_progress", (data: ProgressEvent) => {
