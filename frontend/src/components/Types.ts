@@ -1,4 +1,4 @@
-export type RequestStatus = "queued" | "pending" | "completed" | "failed" | "error";
+export type RequestStatus = "queued" | "pending" | "retrying" | "completed" | "failed" | "error";
 
 export type SearchPayload = {
   search_query: string;
@@ -7,7 +7,13 @@ export type SearchPayload = {
   output_format: string;
 };
 
-export type FailedTrackReason = "not_found" | "download_failed" | "conversion_failed" | "metadata_failed";
+export type FailedTrackReason =
+  | "not_found"
+  | "bot_blocked"
+  | "rate_limited"
+  | "download_failed"
+  | "conversion_failed"
+  | "metadata_failed";
 
 export type FailedTrack = {
   title: string;
@@ -15,6 +21,23 @@ export type FailedTrack = {
   url?: string | null;
   // Short technical cause from the server, e.g. yt-dlp's message.
   error?: string | null;
+};
+
+export type RetryTrackResult = {
+  title: string;
+  url?: string | null;
+  status: "pending" | "succeeded" | "failed";
+  reason?: FailedTrackReason | string;
+  error?: string | null;
+};
+
+export type RetrySummary = {
+  attempted?: number;
+  succeeded?: number;
+  failed?: number;
+  results?: RetryTrackResult[];
+  error?: string;
+  finished_at?: number;
 };
 
 export type DownloadRequest = {
@@ -34,6 +57,9 @@ export type DownloadRequest = {
   // When etaSeconds arrived, so the card can count down between updates.
   etaReceivedAt?: number;
   failedTracks?: FailedTrack[];
+  isRetrying?: boolean;
+  retryResults?: RetryTrackResult[];
+  retrySummary?: RetrySummary;
   queuePosition?: number;
   timestamp: string;
   audio_format: string;

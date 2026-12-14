@@ -11,7 +11,13 @@ from flask import Blueprint, current_app, jsonify, request, session
 
 from app import history
 from app.config import ADMIN_PASSWORD, MUSIC_DIR, retention_seconds
-from app.downloads import cancel_running_job, emit_queue_update, expire_download_state, start_promoted_jobs
+from app.downloads import (
+    cancel_running_job,
+    emit_queue_update,
+    expire_download_state,
+    job_download_url,
+    start_promoted_jobs,
+)
 from app.extensions import socketio
 from app.routes.search import search_request_log
 from app.searches import get_download_total, persist_concurrent_limit
@@ -55,13 +61,21 @@ def _tree_size(path):
     return total
 
 
+def _active_folder_names():
+    active = set()
+    for job in download_state.pending_ids():
+        active.add(job)
+        active.add(f'{job}-retry')
+    return active
+
+
 def _music_entries():
     """Zips and leftover job folders in the music directory.
 
     A folder belongs to a running job while it downloads. Anything else is a
     leftover from a crash or restart and only takes space.
     """
-    active = set(download_state.pending_ids())
+    active = _active_folder_names()
     zips, leftovers = [], []
     try:
         names = os.listdir(MUSIC_DIR)
@@ -90,8 +104,8 @@ def storage_payload():
         'leftover_bytes': sum(item['bytes'] for item in leftovers),
     }
     payload['music_dir_bytes'] = payload['zip_bytes'] + payload['leftover_bytes'] + sum(
-        _tree_size(os.path.join(MUSIC_DIR, job)) for job in download_state.pending_ids()
-        if os.path.isdir(os.path.join(MUSIC_DIR, job))
+        _tree_size(os.path.join(MUSIC_DIR, folder)) for folder in _active_folder_names()
+        if os.path.isdir(os.path.join(MUSIC_DIR, folder))
     )
     try:
         usage = shutil.disk_usage(MUSIC_DIR)
@@ -279,10 +293,20 @@ def admin_overview():
 def admin_cancel_job(unique_id):
     if not is_job_id(unique_id):
         return jsonify({'status': 'error', 'message': 'Unknown job.'}), 404
-    outcome = download_state.request_cancel(unique_id)
+    outcome, was_retry = download_state.request_cancel_with_kind(unique_id)
     if outcome == 'queued':
-        history.finished(unique_id, 'cancelled')
-        socketio.emit('download_cancelled', {'unique_id': unique_id, 'by_admin': True}, namespace='/')
+        if was_retry:
+            payload = {'unique_id': unique_id, 'url': job_download_url(unique_id)}
+            title = download_state.title(unique_id)
+            if title:
+                payload['title'] = title
+            failed_tracks = download_state.failed_tracks(unique_id)
+            if failed_tracks:
+                payload['failed_tracks'] = failed_tracks
+            socketio.emit('download_complete', payload, namespace='/')
+        else:
+            history.finished(unique_id, 'cancelled')
+            socketio.emit('download_cancelled', {'unique_id': unique_id, 'by_admin': True}, namespace='/')
         emit_queue_update()
     elif outcome == 'running':
         cancel_running_job(unique_id, by_admin=True)
@@ -298,7 +322,7 @@ def admin_delete_job_file(unique_id):
     if not is_job_id(unique_id):
         return jsonify({'status': 'error', 'message': 'Unknown job.'}), 404
     status, _ = download_state.lookup(unique_id)
-    if status in ('pending', 'queued'):
+    if status in ('pending', 'queued', 'retrying'):
         return jsonify({'status': 'error', 'message': 'Cancel the job before deleting its file.'}), 409
     path = _zip_path(unique_id)
     if not os.path.isfile(path):
@@ -347,7 +371,7 @@ def admin_cleanup():
                 history.file_deleted(item['id'])
     folders = 0
     if leftovers:
-        active = set(download_state.pending_ids())
+        active = _active_folder_names()
         for item in leftover_dirs:
             if item['name'] in active:
                 continue

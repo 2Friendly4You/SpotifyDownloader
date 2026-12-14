@@ -1,8 +1,10 @@
 import asyncio
 import collections
 import concurrent.futures
+import errno
 import os
 import shutil
+import tempfile
 import threading
 import time
 import zipfile
@@ -15,6 +17,8 @@ from spotdl.utils.config import SPOTIFY_OPTIONS
 from spotdl.utils.formatter import create_file_name
 from spotdl.utils.search import get_simple_songs, reinit_song
 from spotdl.utils.spotify import SpotifyClient, SpotifyError
+
+from cleanup_service import get_directory_size
 
 from app import cancellation, history
 from app.cancellation import JobCancelled
@@ -38,7 +42,7 @@ from app.retries import (
     use_provider,
 )
 from app.state import PROGRESS_DETAIL_KEYS, download_state
-from app.titles import clean_title, title_from_songs, write_zip_title
+from app.titles import clean_title, read_zip_title, spotify_kind, title_from_songs, write_zip_title
 
 _spotify_init_lock = threading.Lock()
 
@@ -53,6 +57,10 @@ METADATA_THREADS = 2
 # Lookups that failed are tried again one by one after these pauses (seconds).
 METADATA_RETRY_DELAYS = (2.0, 5.0, 10.0)
 DOWNLOAD_DONE_PERCENT = 95.0
+RETRY_SEARCH_DONE_PERCENT = 15.0
+RETRY_DOWNLOAD_DONE_PERCENT = 90.0
+MIN_RETRY_HEADROOM_BYTES = 10 * 1024 * 1024
+ESTIMATED_BYTES_PER_SONG = 5 * 1024 * 1024
 
 
 def _logger():
@@ -60,7 +68,7 @@ def _logger():
     return app.logger
 
 
-def report_progress(unique_id, percent, message, force=False, details=None):
+def report_progress(unique_id, percent, message, force=False, details=None, extra=None):
     stored_percent, stored_message, should_emit = download_state.update_progress(
         unique_id, percent, message, details=details
     )
@@ -75,6 +83,13 @@ def report_progress(unique_id, percent, message, force=False, details=None):
         value = (details or {}).get(key)
         if value is not None:
             payload[key] = value
+    if download_state.is_retry(unique_id):
+        payload['retrying'] = True
+        retry_results = download_state.retry_results(unique_id)
+        if retry_results:
+            payload['retry_results'] = retry_results
+    if extra:
+        payload.update(extra)
     socketio.emit('download_progress', payload, namespace='/')
 
 
@@ -163,6 +178,48 @@ class SpotdlProgress:
         })
 
 
+class RetryProgress(SpotdlProgress):
+    """Progress tracker for a manual retry-failed-songs run."""
+
+    def __init__(self, unique_id, total_failed, clock=time.monotonic, workers=4):
+        super().__init__(unique_id, clock=clock, workers=workers)
+        self.total = max(int(total_failed), 0)
+
+    def resolving(self, done, total):
+        fraction = done / total if total else 1.0
+        percent = RETRY_SEARCH_DONE_PERCENT * fraction
+        report_progress(self.unique_id, percent, 'Retrying', force=(done == 0 or done == total), details={
+            'songs_done': 0,
+            'songs_total': self.total,
+        })
+
+    def downloading(self, count):
+        self.total = max(self.total, count)
+        self._eta = ThroughputEta(count, workers=self._workers, clock=self._clock)
+        self._songs = SongProgress(count)
+        self._saved_before = 0
+        report_progress(self.unique_id, RETRY_SEARCH_DONE_PERCENT, 'Retrying', force=True, details={
+            'songs_done': 0,
+            'songs_total': self.total,
+        })
+
+    def song_update(self, key, percent, message):
+        done, running, fraction = self._songs.update(key, percent, message)
+        batch = self._retry_total or self.total
+        left = self._eta.update(done, fraction * batch)
+        details = {
+            'songs_done': self._saved_total(),
+            'songs_total': self.total,
+            'songs_running': running,
+            'eta_seconds': round_eta(left),
+        }
+        if self._retry_total:
+            report_progress(self.unique_id, None, 'Retrying', details=details)
+            return
+        percent = RETRY_SEARCH_DONE_PERCENT + (RETRY_DOWNLOAD_DONE_PERCENT - RETRY_SEARCH_DONE_PERCENT) * fraction
+        report_progress(self.unique_id, percent, 'Retrying', details=details)
+
+
 def youtube_download_percent(data):
     info = data.get('info_dict') or {}
     total = data.get('total_bytes') or data.get('total_bytes_estimate') or 0
@@ -180,37 +237,50 @@ def youtube_download_percent(data):
     return ((index - 1) + fraction) / count * 90
 
 
-def attach_spotdl_progress(downloader, progress, error_sink=None):
+def attach_spotdl_progress(downloader, progress, error_sink=None, on_song_done=None):
     """Give the downloader a fresh progress handler that feeds ``progress``.
 
     With ``error_sink`` (a dict) the real cause of each failed song is kept
     there by song URL. spotDL itself only records a generic text such as
     "YT-DLP download error - <url>".
     """
+    tracker_songs = {}
+    reported_done = set()
+
     def callback(tracker, message):
         # Raising here aborts the yt-dlp download or spotDL step that reported.
         check_cancelled(progress.unique_id)
         progress.song_update(id(tracker), tracker.progress, message)
+        if on_song_done is not None:
+            is_success = message in ('Done', 'Skipped') or ((tracker.progress or 0) >= 100 and message != 'Error')
+            if is_success and id(tracker) not in reported_done:
+                song = tracker_songs.get(id(tracker))
+                if song is not None:
+                    reported_done.add(id(tracker))
+                    on_song_done(song)
 
     handler = ProgressHandler(
         simple_tui=True,
         update_callback=callback,
         web_ui=True,
     )
-    if error_sink is not None:
+    if error_sink is not None or on_song_done is not None:
         new_tracker = handler.get_new_tracker
 
         def get_new_tracker(song):
             tracker = new_tracker(song)
-            notify_error = tracker.notify_error
+            if on_song_done is not None:
+                tracker_songs[id(tracker)] = song
+            if error_sink is not None:
+                notify_error = tracker.notify_error
 
-            def record_error(message, traceback, finish=False):
-                url = getattr(song, 'url', None)
-                if url and isinstance(traceback, BaseException):
-                    error_sink[url] = describe_exception(traceback)
-                return notify_error(message, traceback, finish)
+                def record_error(message, traceback, finish=False):
+                    url = getattr(song, 'url', None)
+                    if url and isinstance(traceback, BaseException):
+                        error_sink[url] = describe_exception(traceback)
+                    return notify_error(message, traceback, finish)
 
-            tracker.notify_error = record_error
+                tracker.notify_error = record_error
             return tracker
 
         handler.get_new_tracker = get_new_tracker
@@ -446,7 +516,7 @@ def collect_copies(copies, download_folder):
             os.rmdir(folder)
 
 
-def download_with_retries(downloader, songs, primary, progress, sleep=time.sleep):
+def download_with_retries(downloader, songs, primary, progress, sleep=time.sleep, on_song_succeeded=None):
     """Download ``songs``, then retry the failures with the retry plan.
 
     Returns the successful (song, path) pairs and a failure entry for each
@@ -458,7 +528,7 @@ def download_with_retries(downloader, songs, primary, progress, sleep=time.sleep
     """
     slots = copy_slots(downloader, songs)
     causes = {}
-    attach_spotdl_progress(downloader, progress, causes)
+    attach_spotdl_progress(downloader, progress, causes, on_song_done=on_song_succeeded)
     progress.downloading(len(songs))
     errors_before = len(downloader.errors)
     copies = []
@@ -466,6 +536,9 @@ def download_with_retries(downloader, songs, primary, progress, sleep=time.sleep
     check_cancelled(progress.unique_id)
 
     succeeded = [(song, path) for song, path in results if path]
+    if on_song_succeeded is not None:
+        for song, _ in succeeded:
+            on_song_succeeded(song)
     failed = [song for song, path in results if not path]
     reasons = reasons_by_url(downloader.errors[errors_before:], failed)
     details = errors_by_url(downloader.errors[errors_before:], failed)
@@ -491,13 +564,17 @@ def download_with_retries(downloader, songs, primary, progress, sleep=time.sleep
             sleep(wait)
         use_provider(downloader, provider)
         causes = {}
-        attach_spotdl_progress(downloader, progress, causes)
+        attach_spotdl_progress(downloader, progress, causes, on_song_done=on_song_succeeded)
         progress.retrying(len(batch))
         errors_before = len(downloader.errors)
         results = download_batch(downloader, batch, slots, copies)
         check_cancelled(progress.unique_id)
         failed = [song for song, path in results if not path] + skipped
-        succeeded.extend((song, path) for song, path in results if path)
+        round_succeeded = [(song, path) for song, path in results if path]
+        succeeded.extend(round_succeeded)
+        if on_song_succeeded is not None:
+            for song, _ in round_succeeded:
+                on_song_succeeded(song)
         round_reasons = reasons_by_url(downloader.errors[errors_before:], failed)
         round_details = errors_by_url(downloader.errors[errors_before:], failed)
         for url, text in causes.items():
@@ -537,14 +614,19 @@ def download_with_retries(downloader, songs, primary, progress, sleep=time.sleep
         try:
             use_provider(downloader, relaxed_provider)
             causes = {}
-            attach_spotdl_progress(downloader, progress, causes)
-            progress.retrying(len(relaxed_batch))
             originals = {}
             relaxed_songs = []
             for song in relaxed_batch:
                 candidate = relaxed_song(song)
                 originals[id(candidate)] = song
                 relaxed_songs.append(candidate)
+            relaxed_done = (
+                (lambda candidate: on_song_succeeded(originals.get(id(candidate), candidate)))
+                if on_song_succeeded is not None
+                else None
+            )
+            attach_spotdl_progress(downloader, progress, causes, on_song_done=relaxed_done)
+            progress.retrying(len(relaxed_batch))
             results = download_batch(downloader, relaxed_songs, slots, copies)
             check_cancelled(progress.unique_id)
             recovered = set()
@@ -553,6 +635,8 @@ def download_with_retries(downloader, songs, primary, progress, sleep=time.sleep
                 if path:
                     succeeded.append((original, path))
                     recovered.add(id(original))
+                    if on_song_succeeded is not None:
+                        on_song_succeeded(original)
             if recovered:
                 failed = [song for song in failed if id(song) not in recovered]
         finally:
@@ -853,6 +937,471 @@ def youtube_postprocessor_hook(unique_id, data):
         report_progress(unique_id, None, 'Embedding metadata')
 
 
+def check_storage_for_retry(music_dir, zip_path, song_count=1):
+    """Return an English error message if retrying would exceed storage limits, else None."""
+    try:
+        max_mb = float(os.getenv('MAX_MUSIC_DIR_SIZE_MB', '0') or 0)
+    except (TypeError, ValueError):
+        max_mb = 0.0
+    if max_mb > 0:
+        max_bytes = max_mb * 1024 * 1024
+        current_bytes = get_directory_size(music_dir)
+        if current_bytes >= max_bytes:
+            return "Storage limit for the music folder has been reached. Please try again later."
+
+    try:
+        free_bytes = shutil.disk_usage(music_dir).free
+        zip_size = os.path.getsize(zip_path) if os.path.isfile(zip_path) else 0
+    except OSError:
+        return None
+
+    needed = zip_size + max(MIN_RETRY_HEADROOM_BYTES, max(int(song_count), 1) * ESTIMATED_BYTES_PER_SONG)
+    if free_bytes < needed:
+        return "Not enough disk space available to retry failed songs."
+    return None
+
+
+def merge_retry_into_zip(zip_path, retry_folder, remaining_failed, title=None):
+    """Atomically merge retried audio files and updated failed-songs.txt into ``zip_path``.
+
+    Writes a complete new archive to a temporary file in the same directory and
+    replaces ``zip_path`` with ``os.replace`` so any concurrent download of the
+    previous ZIP continues cleanly until EOF.
+    """
+    music_dir = os.path.dirname(os.path.abspath(zip_path))
+    base_name = os.path.basename(zip_path)
+    fd, tmp_path = tempfile.mkstemp(prefix=f".{base_name}.", suffix=".tmp", dir=music_dir)
+    os.close(fd)
+
+    try:
+        with zipfile.ZipFile(zip_path, 'r') as old_zf, zipfile.ZipFile(tmp_path, 'w') as new_zf:
+            preserved_comment = old_zf.comment
+            used_names = set()
+
+            for info in old_zf.infolist():
+                if info.is_dir():
+                    continue
+                if info.filename == FAILED_TRACKS_FILE:
+                    continue
+                dst_info = zipfile.ZipInfo(filename=info.filename, date_time=info.date_time)
+                dst_info.compress_type = info.compress_type
+                dst_info.external_attr = info.external_attr
+                with old_zf.open(info, 'r') as src, new_zf.open(dst_info, 'w') as dst:
+                    shutil.copyfileobj(src, dst, 1024 * 1024)
+                used_names.add(info.filename.casefold())
+
+            if os.path.isdir(retry_folder):
+                for name in sorted(os.listdir(retry_folder)):
+                    if name == FAILED_TRACKS_FILE:
+                        continue
+                    filepath = os.path.join(retry_folder, name)
+                    if not os.path.isfile(filepath):
+                        continue
+                    arcname = name
+                    if arcname.casefold() in used_names:
+                        stem, ext = os.path.splitext(name)
+                        suffix = 2
+                        while arcname.casefold() in used_names:
+                            arcname = f"{stem} ({suffix}){ext}"
+                            suffix += 1
+                    new_zf.write(filepath, arcname=arcname, compress_type=zipfile.ZIP_STORED)
+                    used_names.add(arcname.casefold())
+
+            if remaining_failed:
+                new_zf.writestr(
+                    FAILED_TRACKS_FILE,
+                    failed_tracks_text(remaining_failed).encode('utf-8'),
+                    compress_type=zipfile.ZIP_DEFLATED,
+                )
+
+            if preserved_comment:
+                new_zf.comment = preserved_comment
+            else:
+                cleaned = clean_title(title)
+                if cleaned:
+                    new_zf.comment = cleaned.encode('utf-8')[:65535]
+
+        with zipfile.ZipFile(tmp_path, 'r') as check_zf:
+            files = [info for info in check_zf.infolist() if not info.is_dir()]
+            if not files:
+                raise ValueError("Updated archive is empty.")
+            songs_saved = sum(1 for info in files if not info.filename.endswith('.txt'))
+
+        os.replace(tmp_path, zip_path)
+        return songs_saved, os.path.getsize(zip_path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def resolve_retry_songs(downloader, failed_tracks, on_track_checked=None, is_cancelled=None):
+    """Resolve spotDL Song objects for ONLY the failed tracks of a job."""
+    settings = downloader.settings
+    resolved = []
+    failures = []
+    total = len(failed_tracks)
+
+    def check():
+        if is_cancelled is not None and is_cancelled():
+            raise JobCancelled()
+
+    for idx, track in enumerate(failed_tracks):
+        check()
+        url = (track.get('url') or '').strip()
+        query = url if spotify_kind(url) else (track.get('title') or '').strip()
+        if not query:
+            fail = {
+                'title': track.get('title') or 'Unknown song',
+                'reason': 'metadata_failed',
+                'url': track.get('url'),
+                'error': 'Missing track title and URL.',
+            }
+            failures.append((idx, fail))
+            if on_track_checked is not None:
+                on_track_checked(idx, done=idx + 1, total=total, failure=fail)
+            continue
+
+        try:
+            simple = get_simple_songs(
+                [query],
+                use_ytm_data=settings.get("ytm_data", False),
+                playlist_numbering=settings.get("playlist_numbering", False),
+                album_type=settings.get("album_type"),
+                playlist_retain_track_cover=settings.get("playlist_retain_track_cover", False),
+            )
+        except Exception as exc:
+            fail = {
+                'title': track.get('title') or query,
+                'reason': classify_error(describe_exception(exc)) if classify_error(describe_exception(exc)) != 'download_failed' else 'metadata_failed',
+                'url': track.get('url'),
+                'error': describe_exception(exc),
+            }
+            failures.append((idx, fail))
+            if on_track_checked is not None:
+                on_track_checked(idx, done=idx + 1, total=total, failure=fail)
+            continue
+
+        if not simple:
+            fail = {
+                'title': track.get('title') or query,
+                'reason': 'not_found',
+                'url': track.get('url'),
+                'error': 'No matching track found on Spotify.',
+            }
+            failures.append((idx, fail))
+            if on_track_checked is not None:
+                on_track_checked(idx, done=idx + 1, total=total, failure=fail)
+            continue
+
+        song = simple[0]
+        last_exc = None
+        full_song = None
+        for attempt, delay in enumerate((0.0,) + METADATA_RETRY_DELAYS):
+            check()
+            if delay:
+                _sleep(delay, is_cancelled)
+            try:
+                full_song = reinit_song(song)
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+
+        if full_song is None:
+            fallback = playlist_song(song)
+            if fallback is not None:
+                full_song = fallback
+            else:
+                fail = {
+                    'title': track.get('title') or query,
+                    'reason': 'metadata_failed',
+                    'url': track.get('url') or getattr(song, 'url', None),
+                    'error': describe_exception(last_exc) if last_exc else 'Metadata unavailable.',
+                }
+                failures.append((idx, fail))
+                if on_track_checked is not None:
+                    on_track_checked(idx, done=idx + 1, total=total, failure=fail)
+                continue
+
+        resolved.append((idx, full_song))
+        if on_track_checked is not None:
+            on_track_checked(idx, done=idx + 1, total=total, failure=None)
+
+    return resolved, failures
+
+
+def notify_retry_complete(unique_id, failed_tracks=None, retry_summary=None):
+    failed_tracks = (failed_tracks or [])[:MAX_FAILED_TRACKS] or None
+    download_state.finish_retry(unique_id, failed_tracks, retry_summary)
+    payload = {
+        'unique_id': unique_id,
+        'url': job_download_url(unique_id),
+    }
+    title = download_state.title(unique_id)
+    if title:
+        payload['title'] = title
+    if failed_tracks:
+        payload['failed_tracks'] = failed_tracks
+    if retry_summary is not None:
+        payload['retry_summary'] = retry_summary
+    socketio.emit('download_complete', payload, namespace='/')
+
+
+def run_retry_failed_tracks(unique_id, failed_tracks, audio_format, lyrics_format, output_format):
+    """Retry only the failed tracks of a completed job and atomically update its ZIP."""
+    zip_path = os.path.join(MUSIC_DIR, unique_id + ".zip")
+    retry_folder = os.path.join(MUSIC_DIR, f"{unique_id}-retry")
+    if os.path.exists(retry_folder):
+        shutil.rmtree(retry_folder, ignore_errors=True)
+    os.makedirs(retry_folder, exist_ok=True)
+
+    original_failed = [dict(track) for track in failed_tracks]
+    results_map = [
+        {
+            'title': track.get('title') or 'Unknown song',
+            'url': track.get('url'),
+            'status': 'pending',
+        }
+        for track in original_failed
+    ]
+    total_failed = len(original_failed)
+    download_state.set_retry_results(unique_id, results_map)
+
+    downloader = None
+    threads = spotdl_threads()
+    progress = RetryProgress(unique_id, total_failed=total_failed, workers=threads)
+
+    try:
+        check_cancelled(unique_id)
+        if not os.path.isfile(zip_path):
+            notify_retry_complete(
+                unique_id,
+                original_failed,
+                retry_summary={
+                    'attempted': total_failed,
+                    'succeeded': 0,
+                    'failed': total_failed,
+                    'results': results_map,
+                    'error': 'This download has already been cleaned up or has expired.',
+                    'finished_at': time.time(),
+                },
+            )
+            return
+
+        storage_error = check_storage_for_retry(MUSIC_DIR, zip_path, total_failed)
+        if storage_error:
+            notify_retry_complete(
+                unique_id,
+                original_failed,
+                retry_summary={
+                    'attempted': total_failed,
+                    'succeeded': 0,
+                    'failed': total_failed,
+                    'results': results_map,
+                    'error': storage_error,
+                    'finished_at': time.time(),
+                },
+            )
+            return
+
+        progress.resolving(0, total_failed)
+        ensure_spotify_client()
+        downloader = Downloader(settings={
+            "audio_providers": [audio_format],
+            "lyrics_providers": [lyrics_format] if lyrics_format else [],
+            "format": output_format,
+            "output": os.path.join(retry_folder, "{artists} - {title}.{output-ext}"),
+            "threads": threads,
+            "bitrate": "auto",
+            "simple_tui": True,
+            "yt_dlp_args": ytdlp_cli_args(),
+        })
+        cancellation.register(unique_id, cancellation.loop_stopper(downloader.loop))
+        check_cancelled(unique_id)
+
+        def on_track_checked(idx, done, total, failure=None):
+            if failure is not None:
+                results_map[idx] = {
+                    'title': failure['title'],
+                    'url': failure.get('url'),
+                    'status': 'failed',
+                    'reason': failure['reason'],
+                    **({'error': failure['error']} if failure.get('error') else {}),
+                }
+                download_state.set_retry_results(unique_id, results_map)
+            progress.resolving(done, total)
+
+        resolved_pairs, metadata_failures = resolve_retry_songs(
+            downloader,
+            original_failed,
+            on_track_checked=on_track_checked,
+            is_cancelled=lambda: download_state.is_cancelled(unique_id),
+        )
+
+        songs_to_download = [song for _, song in resolved_pairs]
+        idx_by_song_id = {id(song): idx for idx, song in resolved_pairs}
+        indices_by_url = collections.defaultdict(list)
+        for idx, song in resolved_pairs:
+            url = getattr(song, 'url', None)
+            if url:
+                indices_by_url[url].append(idx)
+
+        succeeded_indices = set()
+        results_lock = threading.Lock()
+
+        def mark_song_succeeded(song):
+            with results_lock:
+                idx = idx_by_song_id.get(id(song))
+                if idx is None:
+                    url = getattr(song, 'url', None)
+                    for candidate_idx in indices_by_url.get(url, ()):
+                        if candidate_idx not in succeeded_indices:
+                            idx = candidate_idx
+                            break
+                if idx is None or idx in succeeded_indices:
+                    return
+                succeeded_indices.add(idx)
+                results_map[idx] = {
+                    'title': results_map[idx]['title'],
+                    'url': results_map[idx].get('url'),
+                    'status': 'succeeded',
+                }
+                download_state.set_retry_results(unique_id, results_map)
+                done_count = len(succeeded_indices)
+            report_progress(unique_id, None, 'Retrying', force=True, details={
+                'songs_done': done_count,
+                'songs_total': total_failed,
+            })
+
+        download_failures = []
+        if songs_to_download:
+            succeeded_pairs, download_failures = download_with_retries(
+                downloader,
+                songs_to_download,
+                audio_format,
+                progress,
+                on_song_succeeded=mark_song_succeeded,
+            )
+            for song, _ in succeeded_pairs:
+                mark_song_succeeded(song)
+
+        check_cancelled(unique_id)
+
+        # Match remaining download failures back to their original indices.
+        failure_by_idx = dict(metadata_failures)
+        unmatched_failures = list(download_failures)
+        for idx, song in resolved_pairs:
+            if idx in succeeded_indices:
+                continue
+            song_url = getattr(song, 'url', None)
+            matched = None
+            for pos, entry in enumerate(unmatched_failures):
+                if song_url and entry.get('url') == song_url:
+                    matched = unmatched_failures.pop(pos)
+                    break
+            if matched is None and unmatched_failures:
+                matched = unmatched_failures.pop(0)
+            if matched is None:
+                matched = {
+                    'title': original_failed[idx].get('title') or 'Unknown song',
+                    'reason': 'download_failed',
+                    'url': original_failed[idx].get('url'),
+                }
+            failure_by_idx[idx] = matched
+            results_map[idx] = {
+                'title': matched['title'],
+                'url': matched.get('url'),
+                'status': 'failed',
+                'reason': matched['reason'],
+                **({'error': matched['error']} if matched.get('error') else {}),
+            }
+
+        remaining_failed = [failure_by_idx[idx] for idx in sorted(failure_by_idx)]
+        download_state.set_retry_results(unique_id, results_map)
+
+        storage_error = check_storage_for_retry(MUSIC_DIR, zip_path, max(1, len(succeeded_indices)))
+        if storage_error:
+            notify_retry_complete(
+                unique_id,
+                original_failed,
+                retry_summary={
+                    'attempted': total_failed,
+                    'succeeded': 0,
+                    'failed': total_failed,
+                    'results': results_map,
+                    'error': storage_error,
+                    'finished_at': time.time(),
+                },
+            )
+            return
+
+        report_progress(unique_id, 95, 'Packaging', force=True, details={
+            'songs_done': len(succeeded_indices),
+            'songs_total': total_failed,
+        })
+        check_cancelled(unique_id)
+
+        title = download_state.title(unique_id) or read_zip_title(zip_path)
+        songs_saved, zip_size = merge_retry_into_zip(
+            zip_path, retry_folder, remaining_failed, title=title
+        )
+        history.finished(
+            unique_id,
+            'completed',
+            size_bytes=zip_size,
+            songs_saved=songs_saved,
+            failed_tracks=remaining_failed,
+        )
+        retry_summary = {
+            'attempted': total_failed,
+            'succeeded': len(succeeded_indices),
+            'failed': len(remaining_failed),
+            'results': results_map,
+            'finished_at': time.time(),
+        }
+        notify_retry_complete(unique_id, remaining_failed, retry_summary=retry_summary)
+    except (JobCancelled, asyncio.CancelledError):
+        pass
+    except Exception as e:
+        if not download_state.is_cancelled(unique_id):
+            _logger().error("Unexpected error retrying failed songs for %s: %s", unique_id, e, exc_info=True)
+            if isinstance(e, OSError) and e.errno == errno.ENOSPC:
+                error_text = "Not enough disk space available to retry failed songs."
+            else:
+                error_text = f"Retry failed: {e}"[:180]
+            notify_retry_complete(
+                unique_id,
+                original_failed,
+                retry_summary={
+                    'attempted': total_failed,
+                    'succeeded': 0,
+                    'failed': total_failed,
+                    'results': results_map,
+                    'error': error_text,
+                    'finished_at': time.time(),
+                },
+            )
+    finally:
+        cancellation.unregister(unique_id)
+        try:
+            cancelled = download_state.is_cancelled(unique_id)
+            if cancelled:
+                cancellation.kill_job_processes(unique_id)
+            if downloader is not None and not downloader.loop.is_closed():
+                downloader.loop.close()
+            if os.path.exists(retry_folder):
+                shutil.rmtree(retry_folder, ignore_errors=True)
+            if cancelled:
+                # Never delete the existing completed ZIP when cancelling a retry.
+                notify_retry_complete(unique_id, original_failed, retry_summary=None)
+        finally:
+            start_promoted_jobs(download_state.release(unique_id))
+
+
 def emit_queue_update():
     socketio.emit('queue_update', {
         'queue': download_state.queue_snapshot(),
@@ -861,6 +1410,21 @@ def emit_queue_update():
 
 def start_download_job(job, from_queue=False):
     unique_id = job['unique_id']
+    if job.get('is_retry'):
+        if from_queue:
+            socketio.emit('download_started', {
+                'unique_id': unique_id,
+                'retrying': True,
+            }, namespace='/')
+        socketio.start_background_task(
+            run_retry_failed_tracks,
+            unique_id,
+            job['failed_tracks'],
+            job['audio_format'],
+            job['lyrics_format'],
+            job['output_format'],
+        )
+        return
     history.started(unique_id)
     if from_queue:
         socketio.emit('download_started', {
@@ -897,6 +1461,20 @@ def expire_download_state():
             unique_id,
             killed or 'none',
         )
+        if download_state.pop_timed_out_retry(unique_id):
+            payload = {
+                'unique_id': unique_id,
+                'url': job_download_url(unique_id),
+                'retry_summary': download_state.retry_summary(unique_id),
+            }
+            title = download_state.title(unique_id)
+            if title:
+                payload['title'] = title
+            failed_tracks = download_state.failed_tracks(unique_id)
+            if failed_tracks:
+                payload['failed_tracks'] = failed_tracks
+            socketio.emit('download_complete', payload, namespace='/')
+            continue
         history.finished(unique_id, 'failed', message='Download timed out.')
         socketio.emit('download_failed', {
             'unique_id': unique_id,

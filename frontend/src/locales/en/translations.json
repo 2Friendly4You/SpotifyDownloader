@@ -51,10 +51,26 @@
         },
         "status": {
             "queued": "Queued",
+            "queuedRetry": "Queued (retry)",
             "pending": "In progress",
+            "retrying": "Retrying failed songs",
             "completed": "Completed",
             "failed": "Failed",
             "error": "Error"
+        },
+        "retryFailed": {
+            "button": "Retry failed songs",
+            "retryingButton": "Retrying…",
+            "downloadUpdated": "Download updated ZIP",
+            "cancelRetry": "Cancel retry",
+            "progressCount": "Retrying: {{done}}/{{total}}",
+            "resultsSummary_one": "Result for {{count}} song",
+            "resultsSummary_other": "Results for {{count}} songs",
+            "trackSucceeded": "Added",
+            "trackPending": "Pending…",
+            "summaryAllSucceeded_one": "Retry complete: {{count}} song was added to the ZIP.",
+            "summaryAllSucceeded_other": "Retry complete: All {{count}} songs were added to the ZIP.",
+            "summaryFinished": "Retry complete: {{succeeded}} of {{attempted}} succeeded, {{failed}} still failed."
         },
         "progress": {
             "Searching": "Searching",
@@ -79,6 +95,10 @@
         "cancelRequestMessage": "Are you sure you want to cancel the download of \"{{title}}\"? Files downloaded so far will be deleted.",
         "cancelRequestConfirm": "Cancel and delete",
         "keepDownloading": "Keep downloading",
+        "cancelRetry": "Cancel retry",
+        "cancelRetryMessage": "Cancel retrying failed songs for \"{{title}}\"? Your existing ZIP file will be kept.",
+        "cancelRetryConfirm": "Cancel retry",
+        "keepRetrying": "Keep retrying",
         "removeConfirm": "Remove",
         "deleteRequests": "Delete Requests",
         "deleteRequestMessage": "Remove \"{{title}}\" from the list?",
@@ -162,7 +182,19 @@
         "downloadStartedMessage": "Downloading the ZIP file for \"{{query}}\".",
         "errorLogTitle": "Error log",
         "errorLogMessage": "Downloading the error log for \"{{query}}\".",
-        "fileGoneMessage": "Failed to start the download. The file is probably no longer available."
+        "fileGoneMessage": "Failed to start the download. The file is probably no longer available.",
+        "retryStartedTitle": "Retry started",
+        "retryStartedMessage": "Retrying failed songs for \"{{query}}\".",
+        "retryQueuedTitle": "Queued",
+        "retryQueuedMessage": "Retrying failed songs for \"{{query}}\" is waiting for a free slot.",
+        "retryCompleteTitle": "Retry complete",
+        "retryAllSucceededMessage_one": "{{count}} failed song was added to the ZIP.",
+        "retryAllSucceededMessage_other": "All {{count}} failed songs were added to the ZIP.",
+        "retryPartialMessage": "{{succeeded}} of {{attempted}} songs succeeded, {{failed}} still failed.",
+        "retryNoneSucceededMessage_one": "{{count}} song still failed.",
+        "retryNoneSucceededMessage_other": "All {{count}} songs still failed.",
+        "retryFailedErrorTitle": "Retry failed",
+        "retryFailedErrorMessage": "Could not retry the failed songs."
     },
     "Duplicate": {
         "runningTitle": "This download is already running",

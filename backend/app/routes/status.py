@@ -3,6 +3,7 @@ import os
 from flask import Blueprint, abort, jsonify, send_file, send_from_directory
 
 from app.config import MUSIC_DIR
+from app.retries import read_zip_failed_tracks
 from app.searches import get_download_total
 from app.state import PROGRESS_DETAIL_KEYS, download_state
 from app.titles import content_disposition, is_job_id, read_zip_title, zip_download_name
@@ -50,16 +51,56 @@ def download_counter():
 @status_bp.route('/api/status/<unique_id>', methods=['GET'])
 def check_request(unique_id):
     file_path = os.path.join(MUSIC_DIR, unique_id + ".zip")
-    if download_state.is_cancelled(unique_id):
+    if download_state.is_cancelled(unique_id) and not download_state.is_retry(unique_id):
         # The worker may still be winding down, but for the user the job is gone.
         return jsonify({'status': 'not_found', 'message': 'Request not found or expired.'}), 404
     kind, extra = download_state.lookup(unique_id)
 
     if kind == 'queued':
-        return jsonify(_with_title({
+        body = {
             'status': 'queued',
             'position': extra,
-        }, unique_id)), 202
+        }
+        if download_state.is_retry(unique_id):
+            body['retrying'] = True
+            if os.path.isfile(file_path):
+                body['url'] = f'/api/download/{unique_id}'
+            retry_results = download_state.retry_results(unique_id)
+            if retry_results:
+                body['retry_results'] = retry_results
+            failed_tracks = download_state.failed_tracks(unique_id)
+            if failed_tracks:
+                body['failed_tracks'] = failed_tracks
+        return jsonify(_with_title(body, unique_id)), 202
+
+    if kind == 'retrying':
+        if download_state.is_cancelled(unique_id) and os.path.isfile(file_path):
+            body = {'status': 'completed', 'url': f'/api/download/{unique_id}'}
+            title = download_state.title(unique_id) or read_zip_title(file_path)
+            if title:
+                body['title'] = title
+            failed_tracks = download_state.failed_tracks(unique_id) or read_zip_failed_tracks(file_path)
+            if failed_tracks:
+                body['failed_tracks'] = failed_tracks
+            return jsonify(body), 200
+        progress = download_state.get_progress(unique_id)
+        body = {
+            'status': 'retrying',
+            'progress': round(progress['percent'], 1),
+            'progress_message': progress['message'],
+        }
+        if os.path.isfile(file_path):
+            body['url'] = f'/api/download/{unique_id}'
+        for key in PROGRESS_DETAIL_KEYS:
+            if key in progress:
+                body[key] = progress[key]
+        retry_results = download_state.retry_results(unique_id)
+        if retry_results:
+            body['retry_results'] = retry_results
+        failed_tracks = download_state.failed_tracks(unique_id)
+        if failed_tracks:
+            body['failed_tracks'] = failed_tracks
+        return jsonify(_with_title(body, unique_id)), 202
 
     if kind == 'pending':
         progress = download_state.get_progress(unique_id)
@@ -89,8 +130,13 @@ def check_request(unique_id):
             if title:
                 body['title'] = title
             failed_tracks = download_state.failed_tracks(unique_id)
+            if kind != 'completed' and failed_tracks is None:
+                failed_tracks = read_zip_failed_tracks(file_path)
             if failed_tracks:
                 body['failed_tracks'] = failed_tracks
+            retry_summary = download_state.retry_summary(unique_id)
+            if retry_summary:
+                body['retry_summary'] = retry_summary
             return jsonify(body), 200
         return jsonify({'status': 'error', 'message': 'File was marked completed but is now missing.'}), 404
 

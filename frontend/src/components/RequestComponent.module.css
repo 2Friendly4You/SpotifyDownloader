@@ -120,6 +120,11 @@
   color: var(--background);
 }
 
+.retryButton:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
 .progressBlock {
   display: flex;
   flex-direction: column;
@@ -266,6 +271,10 @@
   border-color: var(--border-color);
 }
 
+.retrying {
+  border-color: var(--accent);
+}
+
 .completed {
   border-color: var(--primary);
 }
@@ -273,4 +282,90 @@
 .failed,
 .error {
   border-color: var(--danger);
+}
+
+.retrySummary {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  font-size: 0.9rem;
+  border: 1px solid var(--border-color);
+  border-radius: 0.5rem;
+  padding: 0.55rem 0.75rem;
+}
+
+.retrySummary_all_succeeded {
+  border-color: var(--primary);
+}
+
+.retrySummary_partial {
+  border-color: var(--accent);
+}
+
+.retrySummary_error {
+  border-color: var(--danger);
+}
+
+.retrySummaryText {
+  font-size: 0.9rem;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.retryResults {
+  font-size: 0.9rem;
+  border: 1px solid var(--border-color);
+  border-radius: 0.5rem;
+  padding: 0.4rem 0.7rem;
+}
+
+.retrySummary .retryResults {
+  border: none;
+  padding: 0;
+}
+
+.retryResults summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.retryResults ul {
+  list-style: none;
+  margin: 0.45rem 0 0.1rem;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  max-height: 14rem;
+  overflow-y: auto;
+}
+
+.retryResults li {
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+}
+
+.retryTrackLabel {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.45rem;
+  min-width: 0;
+}
+
+.retryBadge {
+  flex: none;
+  font-weight: 700;
+}
+
+.retryBadge_succeeded {
+  color: var(--primary);
+}
+
+.retryBadge_failed {
+  color: var(--danger);
+}
+
+.retryBadge_pending {
+  opacity: 0.65;
 }

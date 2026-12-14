@@ -33,6 +33,10 @@ class DownloadState:
         self._cancelled = {}
         self._progress = {}
         self._progress_emit = {}
+        self._retry_jobs = set()
+        self._retry_results = {}
+        self._retry_summaries = {}
+        self._timed_out_retries = set()
         self._concurrent_limit = concurrent_limit
         self._queue_limit = queue_limit
 
@@ -59,11 +63,90 @@ class DownloadState:
             self._queue.append(job)
             return 'queued', len(self._queue)
 
+    def accept_retry(self, job, initial_results=None):
+        """Accept a retry-failed job atomically, enforcing one retry per job and the global queue."""
+        unique_id = job['unique_id']
+        with self._lock:
+            if unique_id in self._pending:
+                if unique_id in self._retry_jobs:
+                    return 'already_running', None
+                return 'active', None
+            for index, existing in enumerate(self._queue):
+                if existing['unique_id'] == unique_id:
+                    if unique_id in self._retry_jobs:
+                        return 'already_queued', index + 1
+                    return 'active', index + 1
+            if len(self._pending) < self._concurrent_limit:
+                self._pending[unique_id] = time.time()
+                self._retry_jobs.add(unique_id)
+                self._cancelled.pop(unique_id, None)
+                self._retry_summaries.pop(unique_id, None)
+                if initial_results is not None:
+                    self._retry_results[unique_id] = [dict(item) for item in initial_results]
+                    self._progress[unique_id] = {
+                        'percent': 0.0,
+                        'message': 'Retrying',
+                        'songs_done': 0,
+                        'songs_total': len(initial_results),
+                    }
+                return 'started', None
+            if len(self._queue) >= self._queue_limit:
+                return 'full', None
+            self._queue.append(job)
+            self._retry_jobs.add(unique_id)
+            self._cancelled.pop(unique_id, None)
+            self._retry_summaries.pop(unique_id, None)
+            if initial_results is not None:
+                self._retry_results[unique_id] = [dict(item) for item in initial_results]
+            return 'queued', len(self._queue)
+
+    def is_retry(self, unique_id):
+        with self._lock:
+            return unique_id in self._retry_jobs
+
+    def set_retry_results(self, unique_id, results):
+        with self._lock:
+            self._retry_results[unique_id] = [dict(item) for item in results]
+
+    def retry_results(self, unique_id):
+        with self._lock:
+            items = self._retry_results.get(unique_id)
+            return [dict(item) for item in items] if items else None
+
+    def finish_retry(self, unique_id, failed_tracks=None, summary=None):
+        with self._lock:
+            self._failed.pop(unique_id, None)
+            self._completed[unique_id] = time.time() + retention_seconds()
+            self._set_failed_tracks_locked(unique_id, failed_tracks)
+            if summary is not None:
+                self._retry_summaries[unique_id] = dict(summary)
+            self._retry_results.pop(unique_id, None)
+            self._retry_jobs.discard(unique_id)
+            self._cancelled.pop(unique_id, None)
+
+    def retry_summary(self, unique_id):
+        with self._lock:
+            summary = self._retry_summaries.get(unique_id)
+            return dict(summary) if summary else None
+
+    def pop_timed_out_retry(self, unique_id):
+        with self._lock:
+            if unique_id in self._timed_out_retries:
+                self._timed_out_retries.discard(unique_id)
+                return True
+            return False
+
+    def clear_cancelled(self, unique_id):
+        with self._lock:
+            self._cancelled.pop(unique_id, None)
+
     def release(self, unique_id):
         with self._lock:
             self._pending.pop(unique_id, None)
             self._progress.pop(unique_id, None)
             self._progress_emit.pop(unique_id, None)
+            self._retry_jobs.discard(unique_id)
+            self._retry_results.pop(unique_id, None)
             return self._promote_locked()
 
     def cancel_queued(self, unique_id):
@@ -71,6 +154,8 @@ class DownloadState:
             for index, job in enumerate(self._queue):
                 if job['unique_id'] == unique_id:
                     del self._queue[index]
+                    self._retry_jobs.discard(unique_id)
+                    self._retry_results.pop(unique_id, None)
                     return True
             return False
 
@@ -80,15 +165,23 @@ class DownloadState:
         A queued job is simply removed. A running job is flagged; the worker
         stops at its next check and releases its slot as usual.
         """
+        outcome, _was_retry = self.request_cancel_with_kind(unique_id)
+        return outcome
+
+    def request_cancel_with_kind(self, unique_id):
+        """Cancel a job and report ``(outcome, was_retry)`` atomically."""
         with self._lock:
+            was_retry = unique_id in self._retry_jobs
             for index, job in enumerate(self._queue):
                 if job['unique_id'] == unique_id:
                     del self._queue[index]
-                    return 'queued'
+                    self._retry_jobs.discard(unique_id)
+                    self._retry_results.pop(unique_id, None)
+                    return 'queued', was_retry
             if unique_id in self._pending:
                 self._cancelled[unique_id] = time.time()
-                return 'running'
-            return None
+                return 'running', was_retry
+            return None, False
 
     def is_cancelled(self, unique_id):
         with self._lock:
@@ -113,6 +206,10 @@ class DownloadState:
             self._failed.pop(unique_id, None)
             self._completed.pop(unique_id, None)
             self._failed_tracks.pop(unique_id, None)
+            self._retry_jobs.discard(unique_id)
+            self._retry_results.pop(unique_id, None)
+            self._retry_summaries.pop(unique_id, None)
+            self._timed_out_retries.discard(unique_id)
 
     def _promote_locked(self):
         promoted = []
@@ -167,6 +264,13 @@ class DownloadState:
         with self._lock:
             stored = self._progress.get(unique_id)
             if stored is None:
+                if unique_id in self._retry_jobs:
+                    results = self._retry_results.get(unique_id) or []
+                    body = {'percent': 0.0, 'message': 'Retrying'}
+                    if results:
+                        body['songs_done'] = 0
+                        body['songs_total'] = len(results)
+                    return body
                 return {'percent': 0.0, 'message': 'Searching'}
             return dict(stored)
 
@@ -211,6 +315,8 @@ class DownloadState:
     def lookup(self, unique_id):
         with self._lock:
             if unique_id in self._pending:
+                if unique_id in self._retry_jobs:
+                    return 'retrying', None
                 return 'pending', None
             for index, job in enumerate(self._queue):
                 if job['unique_id'] == unique_id:
@@ -227,9 +333,18 @@ class DownloadState:
         for unique_id, started in list(self._pending.items()):
             if now - started < PENDING_TTL_SECONDS:
                 continue
+            was_retry = unique_id in self._retry_jobs
             self._pending.pop(unique_id, None)
             self._progress.pop(unique_id, None)
             self._progress_emit.pop(unique_id, None)
+            self._retry_jobs.discard(unique_id)
+            self._retry_results.pop(unique_id, None)
+            if was_retry:
+                self._completed[unique_id] = now + retention_seconds()
+                self._retry_summaries[unique_id] = {'error': 'Retry timed out.', 'finished_at': now}
+                self._timed_out_retries.add(unique_id)
+                timed_out.append(unique_id)
+                continue
             if unique_id in self._completed:
                 continue
             self._failed[unique_id] = ("Download timed out.", now + retention_seconds())
@@ -253,6 +368,10 @@ class DownloadState:
             self._failed_tracks = {
                 key: tracks for key, tracks in self._failed_tracks.items()
                 if key in self._failed or key in self._completed
+            }
+            self._retry_summaries = {
+                key: summary for key, summary in self._retry_summaries.items()
+                if key in self._completed
             }
             queued = {job['unique_id'] for job in self._queue}
             self._titles = {
