@@ -578,7 +578,9 @@ def test_timed_out_retry_keeps_completed_job_and_zip(monkeypatch, _clean_env):
 
     assert download_state.lookup(job_id) == ("completed", None)
     assert download_state.failed_tracks(job_id) == failed
-    assert download_state.retry_summary(job_id)["error"] == "Retry timed out."
+    assert download_state.retry_summary(job_id)["error"] == "Retry timed out due to inactivity."
+    assert download_state.retry_summary(job_id)["timeout_reason"] == "idle_timeout"
     complete_events = [data for name, data in _clean_env if name == "download_complete" and data["unique_id"] == job_id]
     assert complete_events
-    assert complete_events[-1]["retry_summary"]["error"] == "Retry timed out."
+    assert complete_events[-1]["retry_summary"]["error"] == "Retry timed out due to inactivity."
+    assert complete_events[-1]["retry_summary"]["timeout_reason"] == "idle_timeout"

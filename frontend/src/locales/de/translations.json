@@ -47,7 +47,8 @@
                 "rate_limited": "Zu viele Anfragen (Rate-Limit)",
                 "download_failed": "Download fehlgeschlagen",
                 "conversion_failed": "Konvertierung fehlgeschlagen",
-                "metadata_failed": "Metadaten nicht abrufbar"
+                "metadata_failed": "Metadaten nicht abrufbar",
+                "timed_out": "Zeitüberschreitung"
             }
         },
         "status": {

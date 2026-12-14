@@ -47,7 +47,8 @@
                 "rate_limited": "Rate limited",
                 "download_failed": "Download failed",
                 "conversion_failed": "Conversion failed",
-                "metadata_failed": "Metadata unavailable"
+                "metadata_failed": "Metadata unavailable",
+                "timed_out": "Timed out"
             }
         },
         "status": {

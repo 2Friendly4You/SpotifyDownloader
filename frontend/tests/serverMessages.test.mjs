@@ -39,3 +39,35 @@ test("English and unknown messages stay as they are", () => {
   assert.equal(serverMessage("Something odd", "de"), "Something odd");
   assert.equal(serverMessage("", "de"), "");
 });
+
+test("idle, max-runtime, and partial timeout messages are translated to German", () => {
+  assert.equal(
+    serverMessage("Download timed out due to inactivity.", "de"),
+    "Der Download wurde wegen Inaktivität abgebrochen."
+  );
+  assert.equal(
+    serverMessage("Download reached the maximum runtime limit.", "de"),
+    "Der Download hat die maximale Laufzeit erreicht und wurde abgebrochen."
+  );
+  assert.match(
+    serverMessage(
+      "Download timed out due to inactivity. The songs downloaded so far are ready as a partial archive.",
+      "de"
+    ),
+    /Teilergebnis.*Inaktivität/
+  );
+  assert.match(
+    serverMessage(
+      "Download reached the maximum runtime limit. The songs downloaded so far are ready as a partial archive.",
+      "de"
+    ),
+    /Teilergebnis.*maximale Laufzeit/
+  );
+  assert.match(
+    serverMessage(
+      "Retry timed out due to inactivity. The songs recovered so far were added to the archive.",
+      "de"
+    ),
+    /Teilergebnis.*Inaktivität/
+  );
+});

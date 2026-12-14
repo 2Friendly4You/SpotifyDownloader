@@ -19,9 +19,12 @@ MUSIC_DIR = os.environ.get(
 )
 SEARCHES_FILE = os.environ.get('SEARCHES_FILE', 'searches.json')
 
-# Pending downloads used to expire via a one-hour Redis TTL. Keep that limit so a
-# hung worker cannot hold a concurrency slot until the process restarts.
-PENDING_TTL_SECONDS = int(os.environ.get('PENDING_TTL_SECONDS', 3600))
+# Progress-based idle timeout and hard runtime ceiling for running jobs.
+# PENDING_TTL_SECONDS is kept as a backwards-compatible alias for JOB_IDLE_TIMEOUT_SECONDS.
+DEFAULT_JOB_IDLE_TIMEOUT_SECONDS = 3600.0
+DEFAULT_JOB_MAX_RUNTIME_SECONDS = 28800.0
+DEFAULT_JOB_TIMEOUT_GRACE_SECONDS = 15.0
+PENDING_TTL_SECONDS = int(os.environ.get('PENDING_TTL_SECONDS', int(DEFAULT_JOB_IDLE_TIMEOUT_SECONDS)))
 
 VALID_AUDIO_PROVIDERS = {'youtube-music', 'youtube', 'soundcloud', 'bandcamp', 'piped', 'yt-dlp'}
 VALID_LYRICS_PROVIDERS = {'none', 'musixmatch', 'genius', 'azlyrics', 'synced'}
@@ -135,6 +138,34 @@ def youtube_throttle_recovery_seconds(env=None):
     """Seconds without a YouTube block before stepping AIMD throttle back."""
     env = os.environ if env is None else env
     return _env_float(env, 'YOUTUBE_THROTTLE_RECOVERY_SECONDS', DEFAULT_YOUTUBE_THROTTLE_RECOVERY_SECONDS, minimum=1.0)
+
+
+def job_idle_timeout_seconds(env=None):
+    """Seconds without meaningful progress before a running job times out.
+
+    Falls back to the legacy ``PENDING_TTL_SECONDS`` variable when
+    ``JOB_IDLE_TIMEOUT_SECONDS`` is unset.
+    """
+    env = os.environ if env is None else env
+    raw = env.get('JOB_IDLE_TIMEOUT_SECONDS')
+    if raw is not None and str(raw).strip() != '':
+        return _env_float(env, 'JOB_IDLE_TIMEOUT_SECONDS', DEFAULT_JOB_IDLE_TIMEOUT_SECONDS, minimum=0.1)
+    legacy = env.get('PENDING_TTL_SECONDS')
+    if legacy is not None and str(legacy).strip() != '':
+        return _env_float(env, 'PENDING_TTL_SECONDS', DEFAULT_JOB_IDLE_TIMEOUT_SECONDS, minimum=0.1)
+    return DEFAULT_JOB_IDLE_TIMEOUT_SECONDS
+
+
+def job_max_runtime_seconds(env=None):
+    """Hard ceiling in seconds from a job's real start regardless of progress."""
+    env = os.environ if env is None else env
+    return _env_float(env, 'JOB_MAX_RUNTIME_SECONDS', DEFAULT_JOB_MAX_RUNTIME_SECONDS, minimum=0.1)
+
+
+def job_timeout_grace_seconds(env=None):
+    """Grace period in seconds for a timed-out worker thread to finish partial-ZIP rescue."""
+    env = os.environ if env is None else env
+    return _env_float(env, 'JOB_TIMEOUT_GRACE_SECONDS', DEFAULT_JOB_TIMEOUT_GRACE_SECONDS, minimum=0.0)
 
 
 def ytdlp_pot_provider_url(env=None):

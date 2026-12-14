@@ -28,6 +28,7 @@ from app.config import (
     spotdl_threads,
     ytdlp_cli_args,
     ytdlp_python_opts,
+    ytdlp_sleep_requests,
 )
 from app.extensions import socketio
 from app.progress import EtaEstimator, SongProgress, ThroughputEta, round_eta
@@ -50,7 +51,7 @@ from app.retries import (
     use_provider,
 )
 from app.spotify_cache import install_spotify_cache
-from app.state import PROGRESS_DETAIL_KEYS, download_state
+from app.state import PROGRESS_DETAIL_KEYS, TIMEOUT_IDLE, download_state, timeout_message
 from app.titles import clean_title, read_zip_title, spotify_kind, title_from_songs, write_zip_title
 from app.youtube_throttle import youtube_throttle
 
@@ -156,7 +157,11 @@ class SpotdlProgress:
 
     def song_update(self, key, percent, message):
         """One song changed. The card shows the aggregate, not the song's own step."""
+        prev_done = self._songs.done
         done, running, fraction = self._songs.update(key, percent, message)
+        if done > prev_done:
+            # Both finished and permanently failed songs count as forward progress.
+            download_state.touch_progress(self.unique_id)
         batch = self._retry_total or self.total
         left = self._eta.update(done, fraction * batch)
         details = {
@@ -212,7 +217,10 @@ class RetryProgress(SpotdlProgress):
         })
 
     def song_update(self, key, percent, message):
+        prev_done = self._songs.done
         done, running, fraction = self._songs.update(key, percent, message)
+        if done > prev_done:
+            download_state.touch_progress(self.unique_id)
         batch = self._retry_total or self.total
         left = self._eta.update(done, fraction * batch)
         details = {
@@ -563,7 +571,7 @@ def collect_copies(copies, download_folder):
             os.rmdir(folder)
 
 
-def download_with_retries(downloader, songs, primary, progress, sleep=time.sleep, on_song_succeeded=None):
+def download_with_retries(downloader, songs, primary, progress, sleep=None, on_song_succeeded=None, copies=None):
     """Download ``songs``, then retry the failures with the retry plan.
 
     Returns the successful (song, path) pairs and a failure entry for each
@@ -573,12 +581,15 @@ def download_with_retries(downloader, songs, primary, progress, sleep=time.sleep
     user's own provider, because the fallbacks often just do not have the
     song.
     """
+    if sleep is None:
+        sleep = lambda seconds: _sleep(seconds, lambda: download_state.is_cancelled(progress.unique_id))
     slots = copy_slots(downloader, songs)
     causes = {}
     attach_spotdl_progress(downloader, progress, causes, on_song_done=on_song_succeeded)
     progress.downloading(len(songs))
     errors_before = len(downloader.errors)
-    copies = []
+    if copies is None:
+        copies = []
     results = download_batch(downloader, songs, slots, copies)
     check_cancelled(progress.unique_id)
 
@@ -746,7 +757,7 @@ def finish_cancelled(unique_id):
     _logger().info("Download %s was cancelled and cleaned up", unique_id)
 
 
-def mark_failed(unique_id, search_query, message, failed_tracks=None):
+def mark_failed(unique_id, search_query, message, failed_tracks=None, timeout_reason=None):
     _logger().error(f"Download failed for {unique_id} ({search_query}): {message}")
     failed_tracks = (failed_tracks or [])[:MAX_FAILED_TRACKS] or None
     payload = {
@@ -760,14 +771,20 @@ def mark_failed(unique_id, search_query, message, failed_tracks=None):
         payload['title'] = title
     if failed_tracks:
         payload['failed_tracks'] = failed_tracks
-    download_state.mark_failed(unique_id, message, failed_tracks)
+    if timeout_reason:
+        payload['timeout_reason'] = timeout_reason
+    download_state.mark_failed(unique_id, message, failed_tracks, timeout_reason=timeout_reason)
     history.finished(unique_id, 'failed', message=message, failed_tracks=failed_tracks)
     socketio.emit('download_failed', payload, namespace='/')
 
 
-def notify_client_download_complete(unique_id, download_url, failed_tracks=None):
+def notify_client_download_complete(
+    unique_id, download_url, failed_tracks=None, partial_message=None, timeout_reason=None
+):
     failed_tracks = (failed_tracks or [])[:MAX_FAILED_TRACKS] or None
-    download_state.mark_completed(unique_id, failed_tracks)
+    download_state.mark_completed(
+        unique_id, failed_tracks, partial_message=partial_message, timeout_reason=timeout_reason
+    )
     payload = {
         'unique_id': unique_id,
         'url': download_url
@@ -777,6 +794,11 @@ def notify_client_download_complete(unique_id, download_url, failed_tracks=None)
         payload['title'] = title
     if failed_tracks:
         payload['failed_tracks'] = failed_tracks
+    if partial_message:
+        payload['partial'] = True
+        payload['message'] = partial_message
+    if timeout_reason:
+        payload['timeout_reason'] = timeout_reason
     socketio.emit('download_complete', payload, namespace='/')
 
 
@@ -785,6 +807,40 @@ def _zip_compression_for(filename):
     if str(filename).lower().endswith('.txt'):
         return zipfile.ZIP_DEFLATED
     return zipfile.ZIP_STORED
+
+
+def _prune_incomplete_files(folder):
+    """Remove half-written temp/thumbnail/empty files before packaging a partial ZIP."""
+    if not os.path.isdir(folder):
+        return
+    junk_suffixes = ('.part', '.ytdl', '.tmp', '.webp', '.jpg', '.png')
+    for dirpath, _dirnames, filenames in os.walk(folder):
+        for name in filenames:
+            full_path = os.path.join(dirpath, name)
+            lower = name.lower()
+            try:
+                if lower.endswith(junk_suffixes) or (not lower.endswith('.txt') and os.path.getsize(full_path) == 0):
+                    os.remove(full_path)
+            except OSError:
+                pass
+
+
+def _count_audio_files(folder):
+    """Count non-empty downloaded audio files (excluding .txt metadata files)."""
+    if not os.path.isdir(folder):
+        return 0
+    count = 0
+    for dirpath, _dirnames, filenames in os.walk(folder):
+        for name in filenames:
+            if name.lower().endswith('.txt'):
+                continue
+            full_path = os.path.join(dirpath, name)
+            try:
+                if os.path.isfile(full_path) and os.path.getsize(full_path) > 0:
+                    count += 1
+            except OSError:
+                pass
+    return count
 
 
 def create_job_zip(zip_path, download_folder, title=None):
@@ -804,7 +860,18 @@ def create_job_zip(zip_path, download_folder, title=None):
             zf.comment = cleaned.encode('utf-8')[:65535]
 
 
-def publish_zip(unique_id, search_query, download_folder, failed_tracks=None):
+def publish_zip(
+    unique_id,
+    search_query,
+    download_folder,
+    failed_tracks=None,
+    partial_message=None,
+    timeout_reason=None,
+    allow_timed_out=False,
+):
+    if not download_state.try_claim_finish(unique_id, allow_timed_out=allow_timed_out):
+        _logger().info("Skipping publish_zip for %s because the job was already finalized or timed out", unique_id)
+        return False
     current = download_state.get_progress(unique_id)
     report_progress(unique_id, max(current['percent'], 95), 'Packaging', force=True)
     zip_path = os.path.join(MUSIC_DIR, unique_id + ".zip")
@@ -812,8 +879,11 @@ def publish_zip(unique_id, search_query, download_folder, failed_tracks=None):
     create_job_zip(zip_path, download_folder, title=title)
 
     if not os.path.isfile(zip_path):
-        mark_failed(unique_id, search_query, "Download failed: Archive file was not created.")
-        return
+        mark_failed(
+            unique_id, search_query, "Download failed: Archive file was not created.",
+            timeout_reason=timeout_reason,
+        )
+        return False
 
     try:
         with zipfile.ZipFile(zip_path, 'r') as zf:
@@ -821,20 +891,94 @@ def publish_zip(unique_id, search_query, download_folder, failed_tracks=None):
             has_files = bool(files)
             songs_saved = sum(1 for info in files if not info.filename.endswith('.txt'))
     except zipfile.BadZipFile:
-        mark_failed(unique_id, search_query, "Download failed: The downloaded archive is corrupted.")
+        mark_failed(
+            unique_id, search_query, "Download failed: The downloaded archive is corrupted.",
+            timeout_reason=timeout_reason,
+        )
         os.remove(zip_path)
-        return
+        return False
 
     if not has_files:
-        mark_failed(unique_id, search_query, "Download failed: The downloaded archive is empty.")
+        mark_failed(
+            unique_id, search_query, "Download failed: The downloaded archive is empty.",
+            timeout_reason=timeout_reason,
+        )
         os.remove(zip_path)
-        return
+        return False
 
     history.finished(
-        unique_id, 'completed', size_bytes=os.path.getsize(zip_path), songs_saved=songs_saved,
+        unique_id,
+        'completed',
+        message=partial_message,
+        size_bytes=os.path.getsize(zip_path),
+        songs_saved=songs_saved,
         failed_tracks=failed_tracks,
     )
-    notify_client_download_complete(unique_id, job_download_url(unique_id), failed_tracks)
+    notify_client_download_complete(
+        unique_id,
+        job_download_url(unique_id),
+        failed_tracks,
+        partial_message=partial_message,
+        timeout_reason=timeout_reason,
+    )
+    return True
+
+
+def _rescue_timed_out_spotdl(
+    unique_id, search_query, download_folder, songs, prior_failed, succeeded_ids, succeeded_urls, copies, reason
+):
+    """Package already-downloaded songs as a partial ZIP when a spotDL job times out."""
+    cancellation.kill_job_processes(unique_id)
+    if copies:
+        collect_copies(copies, download_folder)
+    _prune_incomplete_files(download_folder)
+
+    remaining_failed = list(prior_failed or [])
+    known_urls = {entry.get('url') for entry in remaining_failed if entry.get('url')}
+    detail = timeout_message(reason, partial=False)
+    for song in songs:
+        song_url = getattr(song, 'url', None)
+        if id(song) in succeeded_ids or (song_url and song_url in succeeded_urls):
+            continue
+        if song_url and song_url in known_urls:
+            continue
+        remaining_failed.append(failure_entry(song, 'timed_out', detail))
+        if song_url:
+            known_urls.add(song_url)
+
+    audio_count = _count_audio_files(download_folder)
+    if audio_count > 0:
+        if remaining_failed:
+            with open(os.path.join(download_folder, FAILED_TRACKS_FILE), 'w', encoding='utf-8') as handle:
+                handle.write(failed_tracks_text(remaining_failed))
+        partial_msg = timeout_message(reason, partial=True)
+        _logger().warning(
+            "Download %s timed out (%s): rescuing %d finished song(s) into partial ZIP (%d remaining failed)",
+            unique_id, reason, audio_count, len(remaining_failed),
+        )
+        publish_zip(
+            unique_id,
+            search_query,
+            download_folder,
+            failed_tracks=remaining_failed,
+            partial_message=partial_msg,
+            timeout_reason=reason,
+            allow_timed_out=True,
+        )
+        return
+
+    if download_state.try_claim_finish(unique_id, allow_timed_out=True):
+        _logger().error(
+            "Download %s timed out (%s) with 0 finished songs; marking failed",
+            unique_id, reason,
+        )
+        mark_failed(
+            unique_id,
+            search_query,
+            detail,
+            failed_tracks=remaining_failed or None,
+            timeout_reason=reason,
+        )
 
 
 def ensure_spotify_client():
@@ -865,15 +1009,29 @@ def _spotdl_lyrics_providers(lyrics_format):
 
 
 def run_spotdl(unique_id, search_query, audio_format, lyrics_format, output_format):
+    download_state.register_worker(unique_id)
     download_folder = os.path.join(MUSIC_DIR, unique_id)
     os.makedirs(download_folder, exist_ok=True)
     downloader = None
+    songs = []
+    failed_tracks = []
+    succeeded_ids = set()
+    succeeded_urls = set()
+    copies = []
+    succeeded_lock = threading.Lock()
     threads = spotdl_threads()
     progress = SpotdlProgress(unique_id, workers=threads)
     progress.searching()
     # Free-text searches are named after the query right away; links get
     # their playlist, album or song name once spotDL has looked them up.
     publish_title(unique_id, title_from_songs(search_query, []))
+
+    def record_song_succeeded(song):
+        with succeeded_lock:
+            succeeded_ids.add(id(song))
+            url = getattr(song, 'url', None)
+            if url:
+                succeeded_urls.add(url)
 
     try:
         ensure_spotify_client()
@@ -896,12 +1054,17 @@ def run_spotdl(unique_id, search_query, audio_format, lyrics_format, output_form
             on_title=lambda title: publish_title(unique_id, title),
         )
         if not songs:
-            mark_failed(
-                unique_id, search_query, "Download failed: No songs found for that search.", failed_tracks
-            )
+            if download_state.try_claim_finish(unique_id):
+                mark_failed(
+                    unique_id, search_query, "Download failed: No songs found for that search.", failed_tracks
+                )
             return
 
-        succeeded, download_failures = download_with_retries(downloader, songs, audio_format, progress)
+        succeeded, download_failures = download_with_retries(
+            downloader, songs, audio_format, progress, on_song_succeeded=record_song_succeeded, copies=copies
+        )
+        for song, _ in succeeded:
+            record_song_succeeded(song)
         failed_tracks += download_failures
         if not succeeded:
             # The card lists each failed song with its reason, so the job
@@ -910,7 +1073,8 @@ def run_spotdl(unique_id, search_query, audio_format, lyrics_format, output_form
                 detail = "No song could be downloaded."
             else:
                 detail = downloader.errors[0] if downloader.errors else "No files were downloaded."
-            mark_failed(unique_id, search_query, f"Download failed: {detail[:150]}", failed_tracks)
+            if download_state.try_claim_finish(unique_id):
+                mark_failed(unique_id, search_query, f"Download failed: {detail[:150]}", failed_tracks)
             return
 
         if failed_tracks:
@@ -926,30 +1090,45 @@ def run_spotdl(unique_id, search_query, audio_format, lyrics_format, output_form
         check_cancelled(unique_id)
         publish_zip(unique_id, search_query, download_folder, failed_tracks)
     except (JobCancelled, asyncio.CancelledError):
-        pass
+        if download_state.is_timed_out(unique_id):
+            reason = download_state.timeout_reason(unique_id) or TIMEOUT_IDLE
+            _rescue_timed_out_spotdl(
+                unique_id, search_query, download_folder, songs, failed_tracks,
+                succeeded_ids, succeeded_urls, copies, reason,
+            )
     except Exception as e:
-        if not download_state.is_cancelled(unique_id):
+        if download_state.is_timed_out(unique_id):
+            reason = download_state.timeout_reason(unique_id) or TIMEOUT_IDLE
+            _rescue_timed_out_spotdl(
+                unique_id, search_query, download_folder, songs, failed_tracks,
+                succeeded_ids, succeeded_urls, copies, reason,
+            )
+        elif not download_state.is_cancelled(unique_id):
             _logger().error(f"Unexpected error in run_spotdl for {unique_id} ({search_query}): {e}", exc_info=True)
-            mark_failed(unique_id, search_query, f"An unexpected error occurred during spotdl processing: {e}")
+            if download_state.try_claim_finish(unique_id):
+                mark_failed(unique_id, search_query, f"An unexpected error occurred during spotdl processing: {e}")
     finally:
         cancellation.unregister(unique_id)
         try:
-            cancelled = download_state.is_cancelled(unique_id)
-            if cancelled:
+            timed_out = download_state.is_timed_out(unique_id)
+            user_cancelled = download_state.is_cancelled(unique_id) and not timed_out
+            if user_cancelled or timed_out:
                 cancellation.kill_job_processes(unique_id)
             if downloader is not None and hasattr(downloader, 'shutdown_helpers'):
                 downloader.shutdown_helpers()
             if downloader is not None and not downloader.loop.is_closed():
                 downloader.loop.close()
             if os.path.exists(download_folder):
-                shutil.rmtree(download_folder, ignore_errors=cancelled)
-            if cancelled:
+                shutil.rmtree(download_folder, ignore_errors=(user_cancelled or timed_out))
+            if user_cancelled:
                 finish_cancelled(unique_id)
         finally:
+            download_state.unregister_worker(unique_id)
             start_promoted_jobs(download_state.release(unique_id))
 
 
 def download_from_youtube(unique_id, url, output_format):
+    download_state.register_worker(unique_id)
     download_folder = os.path.join(MUSIC_DIR, unique_id)
     os.makedirs(download_folder, exist_ok=True)
     eta = EtaEstimator()
@@ -982,41 +1161,61 @@ def download_from_youtube(unique_id, url, output_format):
 
     report_progress(unique_id, 0, 'Downloading', force=True)
 
+    def rescue_youtube_timeout():
+        reason = download_state.timeout_reason(unique_id) or TIMEOUT_IDLE
+        cancellation.kill_job_processes(unique_id)
+        _prune_incomplete_files(download_folder)
+        if _count_audio_files(download_folder) > 0:
+            partial_msg = timeout_message(reason, partial=True)
+            _logger().warning(
+                "YouTube download %s timed out (%s): rescuing %d finished file(s) into partial ZIP",
+                unique_id, reason, _count_audio_files(download_folder),
+            )
+            publish_zip(
+                unique_id, url, download_folder,
+                partial_message=partial_msg, timeout_reason=reason, allow_timed_out=True,
+            )
+        elif download_state.try_claim_finish(unique_id, allow_timed_out=True):
+            mark_failed(unique_id, url, timeout_message(reason, partial=False), timeout_reason=reason)
+
     try:
         with youtube_throttle.slot(is_cancelled=lambda: download_state.is_cancelled(unique_id)):
-            current_delay = youtube_throttle.current_delay
+            current_delay = min(youtube_throttle.current_delay, max(ytdlp_sleep_requests(), 2.0))
             if current_delay > 0:
                 ydl_opts['sleep_interval_requests'] = current_delay
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 ydl.download([url])
         youtube_throttle.record_success()
 
-        for file_in_dir in os.listdir(download_folder):
-            if file_in_dir.endswith(('.webp', '.jpg', '.png')):
-                os.remove(os.path.join(download_folder, file_in_dir))
-
+        _prune_incomplete_files(download_folder)
         check_cancelled(unique_id)
         publish_zip(unique_id, url, download_folder)
 
     except JobCancelled:
-        pass
+        if download_state.is_timed_out(unique_id):
+            rescue_youtube_timeout()
     except Exception as e:
-        if not download_state.is_cancelled(unique_id):
+        if download_state.is_timed_out(unique_id):
+            rescue_youtube_timeout()
+        elif not download_state.is_cancelled(unique_id):
             reason = classify_error(describe_exception(e))
             if reason in ('bot_blocked', 'rate_limited'):
                 youtube_throttle.record_block(reason)
             _logger().error(f"YouTubeDL error for {unique_id} processing {url}: {e}", exc_info=True)
-            mark_failed(unique_id, url, f"YouTube download failed: {e}")
+            if download_state.try_claim_finish(unique_id):
+                mark_failed(unique_id, url, f"YouTube download failed: {e}")
     finally:
         try:
-            cancelled = download_state.is_cancelled(unique_id)
-            if cancelled:
+            timed_out = download_state.is_timed_out(unique_id)
+            user_cancelled = download_state.is_cancelled(unique_id) and not timed_out
+            if user_cancelled or timed_out:
                 cancellation.kill_job_processes(unique_id)
             if os.path.exists(download_folder):
-                shutil.rmtree(download_folder, ignore_errors=cancelled)
-            if cancelled:
+                shutil.rmtree(download_folder, ignore_errors=(user_cancelled or timed_out))
+            if user_cancelled:
                 finish_cancelled(unique_id)
         finally:
+            download_state.unregister_worker(unique_id)
             start_promoted_jobs(download_state.release(unique_id))
 
 
@@ -1135,6 +1334,10 @@ def merge_retry_into_zip(zip_path, retry_folder, remaining_failed, title=None):
                 raise ValueError("Updated archive is empty.")
             songs_saved = sum(1 for info in files if not info.filename.endswith('.txt'))
 
+        # mkstemp creates files with mode 0600; make the archive world-readable
+        # so the separate nginx container (running as non-root) can serve it via
+        # X-Accel-Redirect.
+        os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, zip_path)
         return songs_saved, os.path.getsize(zip_path)
     except Exception:
@@ -1252,9 +1455,17 @@ def resolve_retry_songs(downloader, failed_tracks, on_track_checked=None, is_can
     return resolved, failures
 
 
-def notify_retry_complete(unique_id, failed_tracks=None, retry_summary=None):
+def notify_retry_complete(
+    unique_id, failed_tracks=None, retry_summary=None, partial_message=None, timeout_reason=None
+):
     failed_tracks = (failed_tracks or [])[:MAX_FAILED_TRACKS] or None
-    download_state.finish_retry(unique_id, failed_tracks, retry_summary)
+    download_state.finish_retry(
+        unique_id,
+        failed_tracks,
+        retry_summary,
+        partial_message=partial_message,
+        timeout_reason=timeout_reason,
+    )
     payload = {
         'unique_id': unique_id,
         'url': job_download_url(unique_id),
@@ -1266,11 +1477,17 @@ def notify_retry_complete(unique_id, failed_tracks=None, retry_summary=None):
         payload['failed_tracks'] = failed_tracks
     if retry_summary is not None:
         payload['retry_summary'] = retry_summary
+    if partial_message:
+        payload['partial'] = True
+        payload['message'] = partial_message
+    if timeout_reason:
+        payload['timeout_reason'] = timeout_reason
     socketio.emit('download_complete', payload, namespace='/')
 
 
 def run_retry_failed_tracks(unique_id, failed_tracks, audio_format, lyrics_format, output_format):
     """Retry only the failed tracks of a completed job and atomically update its ZIP."""
+    download_state.register_worker(unique_id)
     zip_path = os.path.join(MUSIC_DIR, unique_id + ".zip")
     retry_folder = os.path.join(MUSIC_DIR, f"{unique_id}-retry")
     if os.path.exists(retry_folder):
@@ -1290,8 +1507,94 @@ def run_retry_failed_tracks(unique_id, failed_tracks, audio_format, lyrics_forma
     download_state.set_retry_results(unique_id, results_map)
 
     downloader = None
+    succeeded_indices = set()
+    copies = []
+    claimed_finish = False
     threads = spotdl_threads()
     progress = RetryProgress(unique_id, total_failed=total_failed, workers=threads)
+
+    def rescue_retry_timeout():
+        reason = download_state.timeout_reason(unique_id) or TIMEOUT_IDLE
+        cancellation.kill_job_processes(unique_id)
+        if copies:
+            collect_copies(copies, retry_folder)
+        _prune_incomplete_files(retry_folder)
+        if not download_state.try_claim_finish(unique_id, allow_timed_out=True):
+            return
+
+        detail = timeout_message(reason, partial=False, is_retry=True)
+        remaining_failed = []
+        for idx, track in enumerate(original_failed):
+            if idx in succeeded_indices:
+                continue
+            entry = {
+                'title': track.get('title') or 'Unknown song',
+                'reason': 'timed_out',
+                'url': track.get('url'),
+                'error': detail,
+            }
+            remaining_failed.append(entry)
+            if results_map[idx]['status'] == 'pending':
+                results_map[idx] = {
+                    'title': entry['title'],
+                    'url': entry.get('url'),
+                    'status': 'failed',
+                    'reason': 'timed_out',
+                    'error': detail,
+                }
+
+        audio_count = _count_audio_files(retry_folder)
+        if audio_count > 0 and os.path.isfile(zip_path):
+            partial_msg = timeout_message(reason, partial=True, is_retry=True)
+            _logger().warning(
+                "Retry %s timed out (%s): merging %d recovered song(s) into existing ZIP (%d still failed)",
+                unique_id, reason, audio_count, len(remaining_failed),
+            )
+            title = download_state.title(unique_id) or read_zip_title(zip_path)
+            songs_saved, zip_size = merge_retry_into_zip(
+                zip_path, retry_folder, remaining_failed, title=title
+            )
+            history.finished(
+                unique_id,
+                'completed',
+                message=partial_msg,
+                size_bytes=zip_size,
+                songs_saved=songs_saved,
+                failed_tracks=remaining_failed,
+            )
+            notify_retry_complete(
+                unique_id,
+                remaining_failed,
+                retry_summary={
+                    'attempted': total_failed,
+                    'succeeded': max(len(succeeded_indices), audio_count),
+                    'failed': len(remaining_failed),
+                    'results': results_map,
+                    'error': partial_msg,
+                    'partial': True,
+                    'timeout_reason': reason,
+                    'finished_at': time.time(),
+                },
+                partial_message=partial_msg,
+                timeout_reason=reason,
+            )
+            return
+
+        _logger().error("Retry %s timed out (%s) with 0 recovered songs", unique_id, reason)
+        notify_retry_complete(
+            unique_id,
+            original_failed,
+            retry_summary={
+                'attempted': total_failed,
+                'succeeded': 0,
+                'failed': total_failed,
+                'results': results_map,
+                'error': detail,
+                'timeout_reason': reason,
+                'finished_at': time.time(),
+            },
+            timeout_reason=reason,
+        )
 
     try:
         check_cancelled(unique_id)
@@ -1370,7 +1673,6 @@ def run_retry_failed_tracks(unique_id, failed_tracks, audio_format, lyrics_forma
             if url:
                 indices_by_url[url].append(idx)
 
-        succeeded_indices = set()
         results_lock = threading.Lock()
 
         def mark_song_succeeded(song):
@@ -1405,6 +1707,7 @@ def run_retry_failed_tracks(unique_id, failed_tracks, audio_format, lyrics_forma
                 audio_format,
                 progress,
                 on_song_succeeded=mark_song_succeeded,
+                copies=copies,
             )
             for song, _ in succeeded_pairs:
                 mark_song_succeeded(song)
@@ -1464,6 +1767,9 @@ def run_retry_failed_tracks(unique_id, failed_tracks, audio_format, lyrics_forma
             'songs_total': total_failed,
         })
         check_cancelled(unique_id)
+        if not download_state.try_claim_finish(unique_id):
+            return
+        claimed_finish = True
 
         title = download_state.title(unique_id) or read_zip_title(zip_path)
         songs_saved, zip_size = merge_retry_into_zip(
@@ -1485,31 +1791,36 @@ def run_retry_failed_tracks(unique_id, failed_tracks, audio_format, lyrics_forma
         }
         notify_retry_complete(unique_id, remaining_failed, retry_summary=retry_summary)
     except (JobCancelled, asyncio.CancelledError):
-        pass
+        if download_state.is_timed_out(unique_id):
+            rescue_retry_timeout()
     except Exception as e:
-        if not download_state.is_cancelled(unique_id):
+        if download_state.is_timed_out(unique_id):
+            rescue_retry_timeout()
+        elif not download_state.is_cancelled(unique_id):
             _logger().error("Unexpected error retrying failed songs for %s: %s", unique_id, e, exc_info=True)
             if isinstance(e, OSError) and e.errno == errno.ENOSPC:
                 error_text = "Not enough disk space available to retry failed songs."
             else:
                 error_text = f"Retry failed: {e}"[:180]
-            notify_retry_complete(
-                unique_id,
-                original_failed,
-                retry_summary={
-                    'attempted': total_failed,
-                    'succeeded': 0,
-                    'failed': total_failed,
-                    'results': results_map,
-                    'error': error_text,
-                    'finished_at': time.time(),
-                },
-            )
+            if claimed_finish or download_state.try_claim_finish(unique_id):
+                notify_retry_complete(
+                    unique_id,
+                    original_failed,
+                    retry_summary={
+                        'attempted': total_failed,
+                        'succeeded': 0,
+                        'failed': total_failed,
+                        'results': results_map,
+                        'error': error_text,
+                        'finished_at': time.time(),
+                    },
+                )
     finally:
         cancellation.unregister(unique_id)
         try:
-            cancelled = download_state.is_cancelled(unique_id)
-            if cancelled:
+            timed_out = download_state.is_timed_out(unique_id)
+            user_cancelled = download_state.is_cancelled(unique_id) and not timed_out
+            if user_cancelled or timed_out:
                 cancellation.kill_job_processes(unique_id)
             if downloader is not None and hasattr(downloader, 'shutdown_helpers'):
                 downloader.shutdown_helpers()
@@ -1517,10 +1828,11 @@ def run_retry_failed_tracks(unique_id, failed_tracks, audio_format, lyrics_forma
                 downloader.loop.close()
             if os.path.exists(retry_folder):
                 shutil.rmtree(retry_folder, ignore_errors=True)
-            if cancelled:
+            if user_cancelled:
                 # Never delete the existing completed ZIP when cancelling a retry.
                 notify_retry_complete(unique_id, original_failed, retry_summary=None)
         finally:
+            download_state.unregister_worker(unique_id)
             start_promoted_jobs(download_state.release(unique_id))
 
 
@@ -1577,10 +1889,24 @@ def start_promoted_jobs(jobs):
 def expire_download_state():
     timed_out, promoted = download_state.expire_stale()
     for unique_id in timed_out:
+        reason = download_state.timeout_reason(unique_id) or TIMEOUT_IDLE
         killed = cancellation.stop(unique_id)
+        if download_state.is_pending(unique_id):
+            _logger().warning(
+                "Download %s timed out (%s); signalling worker to stop and rescue partial results (stopped processes: %s)",
+                unique_id,
+                reason,
+                killed or 'none',
+            )
+            continue
+
+        if not download_state.try_claim_finish(unique_id, allow_timed_out=True):
+            continue
+
         _logger().error(
-            "Download %s timed out and released its concurrency slot (stopped processes: %s)",
+            "Download %s timed out (%s) and released its concurrency slot (stopped processes: %s)",
             unique_id,
+            reason,
             killed or 'none',
         )
         if download_state.pop_timed_out_retry(unique_id):
@@ -1588,6 +1914,7 @@ def expire_download_state():
                 'unique_id': unique_id,
                 'url': job_download_url(unique_id),
                 'retry_summary': download_state.retry_summary(unique_id),
+                'timeout_reason': reason,
             }
             title = download_state.title(unique_id)
             if title:
@@ -1597,10 +1924,13 @@ def expire_download_state():
                 payload['failed_tracks'] = failed_tracks
             socketio.emit('download_complete', payload, namespace='/')
             continue
-        history.finished(unique_id, 'failed', message='Download timed out.')
+
+        msg = timeout_message(reason, partial=False, is_retry=False)
+        history.finished(unique_id, 'failed', message=msg)
         socketio.emit('download_failed', {
             'unique_id': unique_id,
-            'message': 'Download timed out.',
+            'message': msg,
+            'timeout_reason': reason,
             'zip_url': None,
         }, namespace='/')
     start_promoted_jobs(promoted)

@@ -43,6 +43,8 @@ type StatusResponse = {
   retry_summary?: RetrySummary;
   position?: number;
   title?: string;
+  partial?: boolean;
+  timeout_reason?: string;
 };
 
 type SearchResponse = {
@@ -261,7 +263,7 @@ export function DownloadsProvider({ children }: { children: ReactNode }) {
                 ...item,
                 status: nextStatus,
                 url: result.data.url ?? item.url,
-                message: result.data.message || item.message,
+                message: nextStatus === "completed" ? (result.data.message ?? "") : (result.data.message || item.message),
                 progress: result.data.progress ?? item.progress,
                 progressMessage: result.data.progress_message ?? item.progressMessage,
                 songsDone: result.data.songs_done,
@@ -469,6 +471,9 @@ export function DownloadsProvider({ children }: { children: ReactNode }) {
       (data: {
         unique_id: string;
         url: string;
+        message?: string;
+        partial?: boolean;
+        timeout_reason?: string;
         failed_tracks?: FailedTrack[];
         title?: string;
         retry_summary?: RetrySummary;
@@ -482,7 +487,7 @@ export function DownloadsProvider({ children }: { children: ReactNode }) {
                   ...item,
                   status: "completed",
                   url: data.url,
-                  message: "",
+                  message: data.message ?? "",
                   isRetrying: false,
                   queuePosition: undefined,
                   progress: undefined,
