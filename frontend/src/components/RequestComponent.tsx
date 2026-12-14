@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import styles from "./RequestComponent.module.css";
-import type { DownloadRequest } from "./Types";
+import type { DownloadRequest, RetryTrackResult } from "./Types";
 import FailedTrackList from "./FailedTrackList";
 import { useDownloads } from "../DownloadsContext";
 import { etaLabel as pickEtaLabel } from "../eta";
 import { requestName } from "../requestName";
+import { canRetryFailedTracks, isRetryActive, retrySummaryKind } from "../retryHelpers";
 import { serverMessage } from "../serverMessages";
 
 const ETA_TICK_MS = 5000;
@@ -24,6 +25,53 @@ function useNow(active: boolean) {
   return now;
 }
 
+function RetryResultsList({ results, defaultOpen }: { results: RetryTrackResult[]; defaultOpen?: boolean }) {
+  const { t } = useTranslation();
+  if (!results.length) {
+    return null;
+  }
+  return (
+    <details className={styles.retryResults} open={defaultOpen}>
+      <summary>{t("RequestComponent.retryFailed.resultsSummary", { count: results.length })}</summary>
+      <ul>
+        {results.map((track, index) => (
+          <li key={`${track.url ?? track.title}-${index}`}>
+            <div className={styles.failedRow}>
+              <span className={styles.retryTrackLabel}>
+                <span
+                  className={`${styles.retryBadge} ${styles[`retryBadge_${track.status}`] || ""}`}
+                  aria-hidden="true"
+                >
+                  {track.status === "succeeded" ? "✓" : track.status === "failed" ? "✕" : "…"}
+                </span>
+                {track.url ? (
+                  <a href={track.url} target="_blank" rel="noopener noreferrer" className={styles.failedTitle}>
+                    {track.title}
+                  </a>
+                ) : (
+                  <span className={styles.failedTitle}>{track.title}</span>
+                )}
+              </span>
+              <span className={styles.failedReason}>
+                {track.status === "succeeded"
+                  ? t("RequestComponent.retryFailed.trackSucceeded")
+                  : track.status === "pending"
+                    ? t("RequestComponent.retryFailed.trackPending")
+                    : t(`RequestComponent.failedTracks.reasons.${track.reason}`, {
+                        defaultValue: t("RequestComponent.failedTracks.reasons.download_failed"),
+                      })}
+              </span>
+            </div>
+            {track.status === "failed" && track.error && (
+              <span className={styles.failedError}>{track.error}</span>
+            )}
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
+}
+
 function RequestComponent({
   request,
   handleClose,
@@ -31,8 +79,11 @@ function RequestComponent({
   request: DownloadRequest;
   handleClose: () => void;
 }) {
-  const { startFileDownload, retryRequest } = useDownloads();
+  const { startFileDownload, retryRequest, retryFailedTracks, retryingRequestIds } = useDownloads();
   const { t, i18n } = useTranslation();
+  const retryActive = isRetryActive(request);
+  const isSubmittingRetry = retryingRequestIds.includes(request.unique_id);
+  const isRunning = request.status === "pending" || request.status === "retrying";
   const progress = Math.max(0, Math.min(100, Math.round(request.progress ?? 0)));
   const progressLabel = request.progressMessage
     ? t(`RequestComponent.progress.${request.progressMessage}`, {
@@ -54,16 +105,24 @@ function RequestComponent({
     (downloading || retrying) && request.songsRunning && (request.songsTotal ?? 0) > 1
       ? t("RequestComponent.running", { count: request.songsRunning })
       : "";
-  const stageLabel = songCount ? `${progressLabel} ${songCount}` : progressLabel;
-  const now = useNow(request.status === "pending");
+  const stageLabel =
+    request.status === "retrying" && retrying && request.songsTotal
+      ? t("RequestComponent.retryFailed.progressCount", {
+          done: request.songsDone ?? 0,
+          total: request.songsTotal,
+        })
+      : songCount
+        ? `${progressLabel} ${songCount}`
+        : progressLabel;
+  const now = useNow(isRunning);
   const secondsLeft =
     request.etaSeconds == null
       ? null
       : Math.max(0, request.etaSeconds - (request.etaReceivedAt ? (now - request.etaReceivedAt) / 1000 : 0));
   // Before the server has measured anything it sends no estimate; say so
   // instead of guessing "under a minute".
-  const estimating = request.status === "pending" && (searching || downloading || retrying);
-  const eta = request.status === "pending" ? pickEtaLabel(secondsLeft, estimating) : null;
+  const estimating = isRunning && (searching || downloading || retrying);
+  const eta = isRunning ? pickEtaLabel(secondsLeft, estimating) : null;
   const etaLabel = eta
     ? t(`RequestComponent.eta.${eta.key}`, { value: eta.value.toLocaleString(i18n.language) })
     : "";
@@ -71,12 +130,22 @@ function RequestComponent({
 
   const failedTracks =
     request.status === "completed" || request.status === "failed" ? request.failedTracks ?? [] : [];
+  const summaryKind = request.status === "completed" ? retrySummaryKind(request.retrySummary) : null;
+  const showRetryFailedButton = canRetryFailedTracks(request) || retryActive;
+  const updatedZipReady =
+    request.status === "completed" && Boolean(request.retrySummary && (request.retrySummary.succeeded ?? 0) > 0);
 
   // One control per card: while the job is queued or running the trash can
   // cancels it on the server and deletes its files, afterwards it only removes the card.
-  const cancellable = request.status === "pending" || request.status === "queued";
-  const closeLabel = t(cancellable ? "RequestComponent.cancelAndDelete" : "RequestComponent.remove");
-  const showActions = request.status === "completed" || request.status === "failed";
+  const cancellable = request.status === "pending" || request.status === "queued" || request.status === "retrying";
+  const closeLabel = t(
+    retryActive
+      ? "RequestComponent.retryFailed.cancelRetry"
+      : cancellable
+        ? "RequestComponent.cancelAndDelete"
+        : "RequestComponent.remove"
+  );
+  const showActions = request.status === "completed" || request.status === "failed" || retryActive;
 
   const name = requestName(request);
   const isLink = /^https?:\/\//i.test(request.searchQuery.trim());
@@ -89,6 +158,11 @@ function RequestComponent({
     : isLink && cancellable
       ? t("RequestComponent.resolvingName")
       : "";
+
+  const statusText =
+    request.status === "queued" && request.isRetrying
+      ? t("RequestComponent.status.queuedRetry")
+      : t(`RequestComponent.status.${request.status}`, { defaultValue: request.status });
 
   return (
     <div className={`${styles.root} ${styles[request.status] || ""}`}>
@@ -116,15 +190,13 @@ function RequestComponent({
           </svg>
         </button>
       </div>
-      <p className={styles.status}>
-        <Trans i18nKey={`RequestComponent.status.${request.status}`}>{request.status}</Trans>
-      </p>
+      <p className={styles.status}>{statusText}</p>
       {request.status === "queued" && request.queuePosition != null && (
         <p className={styles.queuePosition}>
           {t("RequestComponent.queuePosition", { position: request.queuePosition })}
         </p>
       )}
-      {request.status === "pending" && (
+      {isRunning && (
         <div className={styles.progressBlock}>
           <div className={styles.progressMeta}>
             <span className={styles.progressPercent}>{progress}%</span>
@@ -143,6 +215,32 @@ function RequestComponent({
           {secondaryLabel && <span className={styles.progressEta}>{secondaryLabel}</span>}
         </div>
       )}
+      {retryActive && request.retryResults && request.retryResults.length > 0 && (
+        <RetryResultsList results={request.retryResults} defaultOpen={request.retryResults.length <= 5} />
+      )}
+      {summaryKind && request.retrySummary && (
+        <div className={`${styles.retrySummary} ${styles[`retrySummary_${summaryKind}`] || ""}`}>
+          <p className={styles.retrySummaryText}>
+            {summaryKind === "error"
+              ? serverMessage(request.retrySummary.error || "", i18n.language)
+              : summaryKind === "all_succeeded"
+                ? t("RequestComponent.retryFailed.summaryAllSucceeded", {
+                    count: request.retrySummary.succeeded ?? 0,
+                  })
+                : t("RequestComponent.retryFailed.summaryFinished", {
+                    succeeded: request.retrySummary.succeeded ?? 0,
+                    failed: request.retrySummary.failed ?? 0,
+                    attempted: request.retrySummary.attempted ?? 0,
+                  })}
+          </p>
+          {request.retrySummary.results && request.retrySummary.results.length > 0 && (
+            <RetryResultsList
+              results={request.retrySummary.results}
+              defaultOpen={request.retrySummary.results.length <= 5}
+            />
+          )}
+        </div>
+      )}
       {request.message && <p className={styles.message}>{serverMessage(request.message, i18n.language)}</p>}
       <FailedTrackList tracks={failedTracks} />
       <p className={styles.timestamp}>{new Date(request.timestamp).toLocaleString()}</p>
@@ -150,7 +248,21 @@ function RequestComponent({
         <div className={styles.buttonContainer}>
           {request.status === "completed" && request.url && (
             <button type="button" className={styles.downloadButton} onClick={() => startFileDownload(request)}>
-              <Trans i18nKey="RequestComponent.download">Download</Trans>
+              {updatedZipReady
+                ? t("RequestComponent.retryFailed.downloadUpdated")
+                : t("RequestComponent.download")}
+            </button>
+          )}
+          {showRetryFailedButton && (
+            <button
+              type="button"
+              className={styles.retryButton}
+              disabled={retryActive || isSubmittingRetry}
+              onClick={() => void retryFailedTracks(request.unique_id)}
+            >
+              {retryActive || isSubmittingRetry
+                ? t("RequestComponent.retryFailed.retryingButton")
+                : t("RequestComponent.retryFailed.button")}
             </button>
           )}
           {request.status === "failed" && request.url && (

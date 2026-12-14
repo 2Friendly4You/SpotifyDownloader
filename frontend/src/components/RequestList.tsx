@@ -5,6 +5,7 @@ import { RequestComponent } from "./RequestComponent";
 import Alert, { useAlert } from "./Alert";
 import { useDownloads } from "../DownloadsContext";
 import { requestName } from "../requestName";
+import { isRetryActive } from "../retryHelpers";
 
 function Requests() {
   const { t } = useTranslation();
@@ -12,17 +13,26 @@ function Requests() {
   const { alertState, showAlert, hideAlert, confirmAction } = useAlert();
 
   // Picks the dialog buttons: "OK/Abbrechen" is ambiguous when the question itself is "abbrechen?".
-  const [cancellingActive, setCancellingActive] = useState(false);
+  const [cancellingKind, setCancellingKind] = useState<"none" | "download" | "retry">("none");
 
   const handleClearRequests = () => {
-    setCancellingActive(false);
+    setCancellingKind("none");
     showAlert(t("Alert.deleteRequests"), t("Alert.deleteRequestsMessage"));
   };
 
   const handleCloseRequest = (uniqueId: string) => {
     const request = requests.find((item) => item.unique_id === uniqueId);
+    if (request && isRetryActive(request)) {
+      setCancellingKind("retry");
+      showAlert(
+        t("Alert.cancelRetry"),
+        t("Alert.cancelRetryMessage", { title: requestName(request) }),
+        uniqueId
+      );
+      return;
+    }
     const active = request?.status === "pending" || request?.status === "queued";
-    setCancellingActive(active);
+    setCancellingKind(active ? "download" : "none");
     showAlert(
       t(active ? "Alert.cancelRequest" : "Alert.deleteRequest"),
       t(active ? "Alert.cancelRequestMessage" : "Alert.deleteRequestMessage", { title: request ? requestName(request) : "" }),
@@ -64,9 +74,11 @@ function Requests() {
         onCancel={hideAlert}
         {...(alertState.requestId === null
           ? {}
-          : cancellingActive
-            ? { confirmLabel: t("Alert.cancelRequestConfirm"), cancelLabel: t("Alert.keepDownloading"), danger: true }
-            : { confirmLabel: t("Alert.removeConfirm") })}
+          : cancellingKind === "retry"
+            ? { confirmLabel: t("Alert.cancelRetryConfirm"), cancelLabel: t("Alert.keepRetrying"), danger: true }
+            : cancellingKind === "download"
+              ? { confirmLabel: t("Alert.cancelRequestConfirm"), cancelLabel: t("Alert.keepDownloading"), danger: true }
+              : { confirmLabel: t("Alert.removeConfirm") })}
       />
     </div>
   );

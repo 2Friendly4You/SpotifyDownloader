@@ -122,9 +122,18 @@ def created(job, queued):
         query=job.get('search_query'),
         format=job.get('output_format'),
         provider=None if job.get('is_youtube') else job.get('audio_format'),
+        lyrics_format=None if job.get('is_youtube') else job.get('lyrics_format'),
         source='youtube' if job.get('is_youtube') else 'spotify',
         status='queued' if queued else 'running',
     )
+
+
+def get(unique_id):
+    """Return a copy of one history entry, or None."""
+    with _lock:
+        _load_locked()
+        entry = _entries.get(unique_id)
+        return dict(entry) if entry is not None else None
 
 
 def started(unique_id):

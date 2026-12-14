@@ -51,10 +51,26 @@
         },
         "status": {
             "queued": "In der Warteschlange",
+            "queuedRetry": "In der Warteschlange (Erneuter Versuch)",
             "pending": "Wird geladen",
+            "retrying": "Erneuter Versuch läuft",
             "completed": "Abgeschlossen",
             "failed": "Fehlgeschlagen",
             "error": "Fehler"
+        },
+        "retryFailed": {
+            "button": "Fehlgeschlagene Songs erneut versuchen",
+            "retryingButton": "Erneuter Versuch läuft…",
+            "downloadUpdated": "Aktualisierte ZIP herunterladen",
+            "cancelRetry": "Erneuten Versuch abbrechen",
+            "progressCount": "Erneuter Versuch: {{done}}/{{total}}",
+            "resultsSummary_one": "Ergebnis für {{count}} Song",
+            "resultsSummary_other": "Ergebnisse für {{count}} Songs",
+            "trackSucceeded": "Hinzugefügt",
+            "trackPending": "Läuft…",
+            "summaryAllSucceeded_one": "Erneuter Versuch abgeschlossen: {{count}} Song wurde der ZIP hinzugefügt.",
+            "summaryAllSucceeded_other": "Erneuter Versuch abgeschlossen: Alle {{count}} Songs wurden der ZIP hinzugefügt.",
+            "summaryFinished": "Erneuter Versuch abgeschlossen: {{succeeded}} von {{attempted}} geschafft, {{failed}} weiterhin fehlgeschlagen."
         },
         "progress": {
             "Searching": "Suche",
@@ -79,6 +95,10 @@
         "cancelRequestMessage": "Willst du den Download von \"{{title}}\" wirklich abbrechen? Bereits geladene Dateien werden gelöscht.",
         "cancelRequestConfirm": "Abbrechen und löschen",
         "keepDownloading": "Weiterladen",
+        "cancelRetry": "Erneuten Versuch abbrechen",
+        "cancelRetryMessage": "Willst du den erneuten Versuch für \"{{title}}\" abbrechen? Die bisherige ZIP-Datei bleibt erhalten.",
+        "cancelRetryConfirm": "Versuch abbrechen",
+        "keepRetrying": "Weiterlaufen lassen",
         "removeConfirm": "Entfernen",
         "deleteRequests": "Anfragen löschen",
         "deleteRequestMessage": "Möchtest du \"{{title}}\" aus der Liste entfernen?",
@@ -162,7 +182,19 @@
         "downloadStartedMessage": "Die ZIP-Datei für \"{{query}}\" wird heruntergeladen.",
         "errorLogTitle": "Fehlerprotokoll",
         "errorLogMessage": "Das Fehlerprotokoll für \"{{query}}\" wird heruntergeladen.",
-        "fileGoneMessage": "Der Download konnte nicht gestartet werden. Die Datei ist vermutlich nicht mehr verfügbar."
+        "fileGoneMessage": "Der Download konnte nicht gestartet werden. Die Datei ist vermutlich nicht mehr verfügbar.",
+        "retryStartedTitle": "Erneuter Versuch gestartet",
+        "retryStartedMessage": "Fehlgeschlagene Songs von \"{{query}}\" werden erneut geladen.",
+        "retryQueuedTitle": "In der Warteschlange",
+        "retryQueuedMessage": "Der erneute Versuch für \"{{query}}\" wartet auf einen freien Platz.",
+        "retryCompleteTitle": "Erneuter Versuch abgeschlossen",
+        "retryAllSucceededMessage_one": "{{count}} fehlgeschlagener Song wurde erfolgreich zur ZIP hinzugefügt.",
+        "retryAllSucceededMessage_other": "Alle {{count}} fehlgeschlagenen Songs wurden erfolgreich zur ZIP hinzugefügt.",
+        "retryPartialMessage": "{{succeeded}} von {{attempted}} Songs geschafft, {{failed}} weiterhin fehlgeschlagen.",
+        "retryNoneSucceededMessage_one": "{{count}} Song ist weiterhin fehlgeschlagen.",
+        "retryNoneSucceededMessage_other": "Alle {{count}} Songs sind weiterhin fehlgeschlagen.",
+        "retryFailedErrorTitle": "Erneuter Versuch fehlgeschlagen",
+        "retryFailedErrorMessage": "Die fehlgeschlagenen Songs konnten nicht erneut geladen werden."
     },
     "Duplicate": {
         "runningTitle": "Dieser Download läuft bereits",

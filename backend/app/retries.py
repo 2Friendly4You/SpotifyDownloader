@@ -11,10 +11,11 @@ import copy
 import dataclasses
 import os
 import re
+import zipfile
 
 from spotdl.download.downloader import AUDIO_PROVIDERS
 
-from app.config import ytdlp_cli_args
+from app.config import VALID_OUTPUT_FORMATS, ytdlp_cli_args
 
 # youtube-music first because it matches songs best. youtube comes second
 # because mainstream tracks are much more likely to exist there than on
@@ -38,6 +39,10 @@ REASON_TEXT = {
     'conversion_failed': 'Conversion failed',
     'metadata_failed': 'Metadata unavailable',
 }
+_TEXT_TO_REASON = {label.casefold(): code for code, label in REASON_TEXT.items()}
+_FAILED_LINE_RE = re.compile(
+    r'^(?P<title>.+)\s+\((?P<reason>[^()]+)\)(?:\s+(?P<url>(?:https?://|spotify:)\S+))?\s*$'
+)
 
 
 def fallback_providers(primary, env=None):
@@ -284,3 +289,66 @@ def failed_tracks_text(failed_tracks):
         if track.get('error'):
             lines.append(f"    Error: {track['error']}")
     return '\n'.join(lines) + '\n'
+
+
+def parse_failed_tracks_text(text):
+    """Parse ``failed-songs.txt`` back into failed-track dicts."""
+    if not text:
+        return []
+    tracks = []
+    for raw_line in str(text).splitlines():
+        if not raw_line.strip():
+            continue
+        if raw_line.startswith('    Error:'):
+            if tracks:
+                detail = short_error(raw_line[len('    Error:'):].strip())
+                if detail:
+                    tracks[-1]['error'] = detail
+            continue
+        stripped = raw_line.strip()
+        if stripped.startswith('These ') and stripped.endswith('could not be downloaded:'):
+            continue
+        match = _FAILED_LINE_RE.match(stripped)
+        if not match:
+            continue
+        raw_reason = match.group('reason').strip()
+        if raw_reason in REASON_TEXT:
+            reason = raw_reason
+        else:
+            reason = _TEXT_TO_REASON.get(raw_reason.casefold(), 'download_failed')
+        entry = {
+            'title': match.group('title').strip(),
+            'reason': reason,
+            'url': match.group('url') or None,
+        }
+        tracks.append(entry)
+    return tracks[:MAX_FAILED_TRACKS]
+
+
+def read_zip_failed_tracks(zip_path):
+    """Read and parse ``failed-songs.txt`` from a finished job ZIP, or return None."""
+    try:
+        with zipfile.ZipFile(zip_path, 'r') as archive:
+            if FAILED_TRACKS_FILE not in archive.namelist():
+                return None
+            raw = archive.read(FAILED_TRACKS_FILE).decode('utf-8', errors='replace')
+    except (OSError, zipfile.BadZipFile, KeyError):
+        return None
+    tracks = parse_failed_tracks_text(raw)
+    return tracks or None
+
+
+def infer_zip_output_format(zip_path):
+    """Infer audio output format (e.g. 'mp3', 'flac') from files inside a ZIP."""
+    try:
+        with zipfile.ZipFile(zip_path, 'r') as archive:
+            for info in archive.infolist():
+                if info.is_dir():
+                    continue
+                _, ext = os.path.splitext(info.filename)
+                candidate = ext.lstrip('.').lower()
+                if candidate in VALID_OUTPUT_FORMATS:
+                    return candidate
+    except (OSError, zipfile.BadZipFile):
+        return None
+    return None
