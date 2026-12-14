@@ -1,28 +1,20 @@
 import { useMemo, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { useDownloads } from "../DownloadsContext";
+import {
+  AUDIO_PROVIDERS,
+  LYRICS_PROVIDERS,
+  OUTPUT_FORMATS,
+  type AudioProvider,
+  type LyricsProvider,
+  type OutputFormat,
+} from "../downloadSettings";
 import { spotifyResource } from "../spotifyUrl";
 import { findDuplicate, requestName } from "../requestName";
 import type { DownloadRequest } from "./Types";
 import { useNotification } from "./Notification";
 import Alert, { useAlert } from "./Alert";
 import styles from "./SearchFields.module.css";
-
-const AUDIO_PROVIDERS = [
-  { value: "youtube-music", label: "YouTube Music" },
-  { value: "youtube", label: "YouTube" },
-  { value: "soundcloud", label: "SoundCloud" },
-  { value: "piped", label: "Piped" },
-];
-
-const LYRICS_PROVIDERS = [
-  { value: "musixmatch", label: "musixmatch" },
-  { value: "genius", label: "genius" },
-  { value: "azlyrics", label: "azlyrics" },
-  { value: "synced", label: "synced" },
-];
-
-const OUTPUT_FORMATS = ["mp3", "m4a", "wav", "flac", "ogg", "opus"];
 
 const YOUTUBE_REGEX = /^(https?:\/\/)?(www\.)?(youtube\.com|youtu\.be)\/.+$/;
 
@@ -45,13 +37,11 @@ function highlightCard(card: HTMLElement) {
 
 function SearchFields() {
   const { t } = useTranslation();
-  const { submitSearch, requests } = useDownloads();
+  const { submitSearch, requests, downloadSettings, updateDownloadSettings } = useDownloads();
   const { notify } = useNotification();
   const { alertState, showAlert, hideAlert, confirmAction } = useAlert();
   const [query, setQuery] = useState("");
-  const [audioFormat, setAudioFormat] = useState("youtube-music");
-  const [lyricsFormat, setLyricsFormat] = useState("musixmatch");
-  const [outputFormat, setOutputFormat] = useState("mp3");
+  const { audioFormat, lyricsFormat, outputFormat } = downloadSettings;
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [duplicate, setDuplicate] = useState<DownloadRequest | null>(null);
 
@@ -160,7 +150,7 @@ function SearchFields() {
             <select
               id="audio_format"
               value={isYouTubeUrl ? "yt-dlp" : audioFormat}
-              onChange={(event) => setAudioFormat(event.target.value)}
+              onChange={(event) => updateDownloadSettings({ audioFormat: event.target.value as AudioProvider })}
               disabled={isYouTubeUrl}
             >
               {isYouTubeUrl ? (
@@ -181,7 +171,7 @@ function SearchFields() {
             <select
               id="lyrics_format"
               value={lyricsFormat}
-              onChange={(event) => setLyricsFormat(event.target.value)}
+              onChange={(event) => updateDownloadSettings({ lyricsFormat: event.target.value as LyricsProvider })}
               disabled={isYouTubeUrl}
             >
               {LYRICS_PROVIDERS.map((provider) => (
@@ -198,7 +188,7 @@ function SearchFields() {
             <select
               id="output_format"
               value={outputFormat}
-              onChange={(event) => setOutputFormat(event.target.value)}
+              onChange={(event) => updateDownloadSettings({ outputFormat: event.target.value as OutputFormat })}
             >
               {OUTPUT_FORMATS.map((format) => (
                 <option key={format} value={format}>

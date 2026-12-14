@@ -13,6 +13,12 @@ import type {
   SearchPayload,
 } from "./components/Types";
 import { isRetryActive, retrySummaryKind, withCacheBuster } from "./retryHelpers";
+import {
+  loadDownloadSettings,
+  sanitizeDownloadSettings,
+  saveDownloadSettings,
+  type DownloadSettings,
+} from "./downloadSettings";
 import { serverMessage } from "./serverMessages";
 
 const STORAGE_KEY = "userDownloads";
@@ -98,6 +104,8 @@ type DownloadsContextValue = {
   requests: DownloadRequest[];
   downloadCount: number;
   retryingRequestIds: string[];
+  downloadSettings: DownloadSettings;
+  updateDownloadSettings: (patch: Partial<DownloadSettings>) => void;
   submitSearch: (payload: SearchPayload) => Promise<boolean>;
   removeRequest: (uniqueId: string) => void;
   clearRequests: () => void;
@@ -146,9 +154,18 @@ export function DownloadsProvider({ children }: { children: ReactNode }) {
   const { notify } = useNotification();
   const [requests, setRequests] = useState<DownloadRequest[]>(() => loadStoredRequests());
   const [downloadCount, setDownloadCount] = useState(0);
+  const [downloadSettings, setDownloadSettings] = useState<DownloadSettings>(() => loadDownloadSettings());
   const [socketConnected, setSocketConnected] = useState(false);
   const [retryingRequestIds, setRetryingRequestIds] = useState<string[]>([]);
   const submittingRetryRef = useRef<Set<string>>(new Set());
+
+  const updateDownloadSettings = useCallback((patch: Partial<DownloadSettings>) => {
+    setDownloadSettings((current) => {
+      const next = sanitizeDownloadSettings({ ...current, ...patch }, current);
+      saveDownloadSettings(next);
+      return next;
+    });
+  }, []);
 
   const updateRequests = useCallback((updater: (current: DownloadRequest[]) => DownloadRequest[]) => {
     setRequests((current) => {
@@ -689,6 +706,8 @@ export function DownloadsProvider({ children }: { children: ReactNode }) {
       requests,
       downloadCount,
       retryingRequestIds,
+      downloadSettings,
+      updateDownloadSettings,
       submitSearch,
       removeRequest,
       clearRequests,
@@ -699,6 +718,7 @@ export function DownloadsProvider({ children }: { children: ReactNode }) {
     [
       clearRequests,
       downloadCount,
+      downloadSettings,
       removeRequest,
       requests,
       retryFailedTracks,
@@ -706,6 +726,7 @@ export function DownloadsProvider({ children }: { children: ReactNode }) {
       retryingRequestIds,
       startFileDownload,
       submitSearch,
+      updateDownloadSettings,
     ]
   );
 
