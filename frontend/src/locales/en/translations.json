@@ -7,6 +7,7 @@
         "queryLabel": "Search for a song or URL",
         "audioLabel": "Audio provider",
         "lyricsLabel": "Lyrics provider",
+        "lyricsNone": "None (faster)",
         "outputLabel": "Output format",
         "missingTitle": "Oops...",
         "missingMessage": "Please provide a search query and select an output format!",
@@ -46,7 +47,8 @@
                 "rate_limited": "Rate limited",
                 "download_failed": "Download failed",
                 "conversion_failed": "Conversion failed",
-                "metadata_failed": "Metadata unavailable"
+                "metadata_failed": "Metadata unavailable",
+                "timed_out": "Timed out"
             }
         },
         "status": {
@@ -339,6 +341,9 @@
             "cpus_other": "{{count}} CPUs",
             "memory": "App memory",
             "versions": "Versions",
+            "youtubeThrottle": "YouTube throttle",
+            "youtubeThrottleNormal": "Normal ({{inFlight}}/{{concurrency}} active · {{delay}}s delay · {{blocks}} blocks)",
+            "youtubeThrottleActive": "Throttled ({{inFlight}}/{{concurrency}} of {{baseConcurrency}} slots · {{delay}}s delay · {{blocks}} blocks)",
             "ffmpeg": "FFmpeg",
             "cleanup": "Automatic cleanup",
             "writable": "Music folder writable",

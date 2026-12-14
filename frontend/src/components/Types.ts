@@ -154,6 +154,21 @@ export type AdminOverview = {
     cleanup_running: boolean;
     music_dir_writable: boolean;
     versions: { spotdl: string | null; yt_dlp: string | null; python: string };
+    youtube_throttle?: {
+      throttled: boolean;
+      current_concurrency: number;
+      base_concurrency: number;
+      in_flight: number;
+      current_delay_seconds: number;
+      base_delay_seconds: number;
+      max_delay_seconds: number;
+      consecutive_successes: number;
+      recovery_successes: number;
+      recovery_seconds: number;
+      total_blocks: number;
+      total_recoveries: number;
+      last_block_at: number | null;
+    };
   };
   settings: {
     concurrent_limit: number;

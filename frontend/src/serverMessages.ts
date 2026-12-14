@@ -11,6 +11,13 @@ const GERMAN: Record<string, string> = {
   "Request not found or expired.": "Diesen Download gibt es nicht mehr oder er ist abgelaufen.",
   "File was marked completed but is now missing.": "Die Datei war fertig, ist aber nicht mehr da.",
   "Download timed out.": "Der Download hat zu lange gedauert und wurde abgebrochen.",
+  "Download timed out due to inactivity.": "Der Download wurde wegen Inaktivität abgebrochen.",
+  "Download reached the maximum runtime limit.":
+    "Der Download hat die maximale Laufzeit erreicht und wurde abgebrochen.",
+  "Download timed out due to inactivity. The songs downloaded so far are ready as a partial archive.":
+    "Teilergebnis: Der Download wurde wegen Inaktivität abgebrochen. Die bisher geladenen Songs sind in der ZIP-Datei enthalten – fehlende Songs kannst du unten erneut versuchen.",
+  "Download reached the maximum runtime limit. The songs downloaded so far are ready as a partial archive.":
+    "Teilergebnis: Der Download hat die maximale Laufzeit erreicht. Die bisher geladenen Songs sind in der ZIP-Datei enthalten – fehlende Songs kannst du unten erneut versuchen.",
   "Archive file was not created.": "Die ZIP-Datei wurde nicht erstellt.",
   "The downloaded archive is corrupted.": "Die ZIP-Datei ist beschädigt.",
   "The downloaded archive is empty.": "Die ZIP-Datei ist leer.",
@@ -31,6 +38,13 @@ const GERMAN: Record<string, string> = {
   "Not enough disk space available to retry failed songs.":
     "Es ist nicht genug Speicherplatz frei, um fehlgeschlagene Songs erneut zu versuchen.",
   "Retry timed out.": "Der erneute Versuch hat zu lange gedauert und wurde abgebrochen.",
+  "Retry timed out due to inactivity.": "Der erneute Versuch wurde wegen Inaktivität abgebrochen.",
+  "Retry reached the maximum runtime limit.":
+    "Der erneute Versuch hat die maximale Laufzeit erreicht und wurde abgebrochen.",
+  "Retry timed out due to inactivity. The songs recovered so far were added to the archive.":
+    "Teilergebnis: Der erneute Versuch wurde wegen Inaktivität abgebrochen. Die bisher nachgeladenen Songs wurden der ZIP-Datei hinzugefügt.",
+  "Retry reached the maximum runtime limit. The songs recovered so far were added to the archive.":
+    "Teilergebnis: Der erneute Versuch hat die maximale Laufzeit erreicht. Die bisher nachgeladenen Songs wurden der ZIP-Datei hinzugefügt.",
 };
 
 const GERMAN_PREFIXES: [string, string][] = [

@@ -285,10 +285,11 @@ def test_a_lookup_that_keeps_failing_uses_the_playlist_data(monkeypatch):
     assert song.date == "" and song.isrc == ""
 
 
-def test_metadata_lookups_run_two_at_a_time(monkeypatch):
+def test_metadata_lookups_respect_configured_concurrency(monkeypatch):
     import threading
     import time as real_time
 
+    monkeypatch.setenv("METADATA_THREADS", "2")
     playlist = [_playlist_song(str(i), f"Song {i}") for i in range(6)]
     monkeypatch.setattr(downloads, "get_simple_songs", lambda query, **kwargs: playlist)
     lock = threading.Lock()

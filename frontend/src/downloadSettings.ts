@@ -8,6 +8,7 @@ export const AUDIO_PROVIDERS = [
 ] as const;
 
 export const LYRICS_PROVIDERS = [
+  { value: "none", label: "None" },
   { value: "musixmatch", label: "musixmatch" },
   { value: "genius", label: "genius" },
   { value: "azlyrics", label: "azlyrics" },
@@ -30,7 +31,7 @@ export type StorageLike = Pick<Storage, "getItem" | "setItem">;
 
 export const DEFAULT_DOWNLOAD_SETTINGS: DownloadSettings = {
   audioFormat: "youtube-music",
-  lyricsFormat: "musixmatch",
+  lyricsFormat: "none",
   outputFormat: "mp3",
 };
 

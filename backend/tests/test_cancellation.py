@@ -179,6 +179,7 @@ def test_expire_download_state_stops_timed_out_jobs(monkeypatch, events):
     assert stopped == ["hung-job"]
     assert ("download_failed", {
         "unique_id": "hung-job",
-        "message": "Download timed out.",
+        "message": "Download timed out due to inactivity.",
+        "timeout_reason": "idle_timeout",
         "zip_url": None,
     }) in events

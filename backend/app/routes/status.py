@@ -1,8 +1,8 @@
 import os
 
-from flask import Blueprint, abort, jsonify, send_file, send_from_directory
+from flask import Blueprint, Response, abort, jsonify, send_file, send_from_directory
 
-from app.config import MUSIC_DIR
+from app.config import MUSIC_DIR, nginx_accel_redirect_prefix
 from app.retries import read_zip_failed_tracks
 from app.searches import get_download_total
 from app.state import PROGRESS_DETAIL_KEYS, download_state
@@ -29,10 +29,18 @@ def download_zip(unique_id):
     if not os.path.isfile(path):
         abort(404)
     title = download_state.title(unique_id) or read_zip_title(path)
-    response = send_file(path, mimetype='application/zip', conditional=True, max_age=0)
-    response.headers['Content-Disposition'] = content_disposition(
+    disposition = content_disposition(
         zip_download_name(title, unique_id), f'{unique_id}.zip'
     )
+    accel_prefix = nginx_accel_redirect_prefix()
+    if accel_prefix:
+        response = Response(b'', status=200, mimetype='application/zip')
+        response.headers['X-Accel-Redirect'] = f'{accel_prefix}/{unique_id}.zip'
+        response.headers['Content-Disposition'] = disposition
+        response.headers['Cache-Control'] = 'no-cache'
+        return response
+    response = send_file(path, mimetype='application/zip', conditional=True, max_age=0)
+    response.headers['Content-Disposition'] = disposition
     return response
 
 
@@ -51,7 +59,11 @@ def download_counter():
 @status_bp.route('/api/status/<unique_id>', methods=['GET'])
 def check_request(unique_id):
     file_path = os.path.join(MUSIC_DIR, unique_id + ".zip")
-    if download_state.is_cancelled(unique_id) and not download_state.is_retry(unique_id):
+    if (
+        download_state.is_cancelled(unique_id)
+        and not download_state.is_retry(unique_id)
+        and not download_state.is_timed_out(unique_id)
+    ):
         # The worker may still be winding down, but for the user the job is gone.
         return jsonify({'status': 'not_found', 'message': 'Request not found or expired.'}), 404
     kind, extra = download_state.lookup(unique_id)
@@ -121,6 +133,9 @@ def check_request(unique_id):
         failed_tracks = download_state.failed_tracks(unique_id)
         if failed_tracks:
             body['failed_tracks'] = failed_tracks
+        timeout_reason = download_state.timeout_reason(unique_id)
+        if timeout_reason:
+            body['timeout_reason'] = timeout_reason
         return jsonify(_with_title(body, unique_id)), 200
 
     if kind == 'completed' or os.path.isfile(file_path):
@@ -137,6 +152,13 @@ def check_request(unique_id):
             retry_summary = download_state.retry_summary(unique_id)
             if retry_summary:
                 body['retry_summary'] = retry_summary
+            partial_msg = download_state.partial_message(unique_id)
+            timeout_reason = download_state.timeout_reason(unique_id)
+            if partial_msg:
+                body['partial'] = True
+                body['message'] = partial_msg
+            if timeout_reason:
+                body['timeout_reason'] = timeout_reason
             return jsonify(body), 200
         return jsonify({'status': 'error', 'message': 'File was marked completed but is now missing.'}), 404
 

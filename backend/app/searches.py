@@ -46,7 +46,7 @@ def write_searches_file(data):
 def load_initial_concurrent_limit():
     data = read_searches_file()
     if not data:
-        return int(os.environ.get('MAX_PENDING_REQUESTS', 5))
+        return int(os.environ.get('MAX_PENDING_REQUESTS', 2))
     limit = data.get('concurrent_limit')
     if limit is not None:
         try:
@@ -55,7 +55,7 @@ def load_initial_concurrent_limit():
                 return parsed
         except (TypeError, ValueError):
             pass
-    return int(os.environ.get('MAX_PENDING_REQUESTS', 5))
+    return int(os.environ.get('MAX_PENDING_REQUESTS', 2))
 
 
 def persist_concurrent_limit(limit):

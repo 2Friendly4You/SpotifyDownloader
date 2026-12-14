@@ -13,6 +13,7 @@ import type {
   SearchPayload,
 } from "./components/Types";
 import { isRetryActive, retrySummaryKind, withCacheBuster } from "./retryHelpers";
+import { createThrottledPersister, isActiveRequest, selectRequestsToPoll } from "./pollingHelpers";
 import {
   loadDownloadSettings,
   sanitizeDownloadSettings,
@@ -24,6 +25,7 @@ import { serverMessage } from "./serverMessages";
 const STORAGE_KEY = "userDownloads";
 const ACTIVE_POLL_MS = 15_000;
 const DISCONNECTED_POLL_MS = 5_000;
+const STORAGE_THROTTLE_MS = 1_500;
 
 type StatusResponse = {
   status?: RequestStatus | "not_found";
@@ -41,6 +43,8 @@ type StatusResponse = {
   retry_summary?: RetrySummary;
   position?: number;
   title?: string;
+  partial?: boolean;
+  timeout_reason?: string;
 };
 
 type SearchResponse = {
@@ -147,7 +151,7 @@ function triggerBrowserDownload(url: string) {
   document.body.appendChild(iframe);
   window.setTimeout(() => {
     iframe.remove();
-  }, 2000);
+  }, 15_000);
 }
 
 export function DownloadsProvider({ children }: { children: ReactNode }) {
@@ -158,6 +162,25 @@ export function DownloadsProvider({ children }: { children: ReactNode }) {
   const [socketConnected, setSocketConnected] = useState(false);
   const [retryingRequestIds, setRetryingRequestIds] = useState<string[]>([]);
   const submittingRetryRef = useRef<Set<string>>(new Set());
+  const requestsRef = useRef<DownloadRequest[]>(requests);
+  const refreshInFlightRef = useRef(false);
+  const persisterRef = useRef(createThrottledPersister<DownloadRequest[]>(persistRequests, STORAGE_THROTTLE_MS));
+
+  useEffect(() => {
+    requestsRef.current = requests;
+  }, [requests]);
+
+  useEffect(() => {
+    const persister = persisterRef.current;
+    const flush = () => persister.flush();
+    window.addEventListener("pagehide", flush);
+    window.addEventListener("beforeunload", flush);
+    return () => {
+      window.removeEventListener("pagehide", flush);
+      window.removeEventListener("beforeunload", flush);
+      persister.flush();
+    };
+  }, []);
 
   const updateDownloadSettings = useCallback((patch: Partial<DownloadSettings>) => {
     setDownloadSettings((current) => {
@@ -167,13 +190,24 @@ export function DownloadsProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
-  const updateRequests = useCallback((updater: (current: DownloadRequest[]) => DownloadRequest[]) => {
-    setRequests((current) => {
-      const next = sortRequests(updater(current));
-      persistRequests(next);
-      return next;
-    });
-  }, []);
+  const updateRequests = useCallback(
+    (
+      updater: (current: DownloadRequest[]) => DownloadRequest[],
+      options?: { throttlePersist?: boolean; skipSort?: boolean }
+    ) => {
+      setRequests((current) => {
+        const updated = updater(current);
+        const next = options?.skipSort ? updated : sortRequests(updated);
+        if (options?.throttlePersist) {
+          persisterRef.current.schedule(next);
+        } else {
+          persisterRef.current.writeNow(next);
+        }
+        return next;
+      });
+    },
+    []
+  );
 
   const upsertRequest = useCallback((nextItem: DownloadRequest) => {
     updateRequests((current) => {
@@ -199,75 +233,101 @@ export function DownloadsProvider({ children }: { children: ReactNode }) {
     loadCounter();
   }, []);
 
-  const refreshStored = useCallback(async () => {
-    const stored = loadStoredRequests();
-    if (stored.length === 0) {
+  const refreshStored = useCallback(async (onlyActive: boolean = false) => {
+    if (refreshInFlightRef.current) {
+      return;
+    }
+    const baseList = onlyActive ? requestsRef.current : loadStoredRequests();
+    const targets = selectRequestsToPoll(baseList, onlyActive);
+    if (targets.length === 0) {
       return;
     }
 
-    const refreshed: DownloadRequest[] = [];
-    for (const item of stored) {
-      try {
-        const result = await apiFetch<StatusResponse>(`/api/status/${item.unique_id}`);
-        if (result.data.message === "File was marked completed but is now missing.") {
-          continue;
-        }
-        if (result.status === 404 || result.data.status === "not_found") {
-          if (item.status === "failed") {
-            refreshed.push(item);
+    refreshInFlightRef.current = true;
+    try {
+      const results = await Promise.all(
+        targets.map(async (item): Promise<{ id: string; next: DownloadRequest | null }> => {
+          try {
+            const result = await apiFetch<StatusResponse>(`/api/status/${item.unique_id}`);
+            if (result.data.message === "File was marked completed but is now missing.") {
+              return { id: item.unique_id, next: null };
+            }
+            if (result.status === 404 || result.data.status === "not_found") {
+              return { id: item.unique_id, next: item.status === "failed" ? item : null };
+            }
+            const nextStatus = (result.data.status as RequestStatus) || item.status;
+            const retryingNow = nextStatus === "retrying" || (nextStatus === "queued" && Boolean(result.data.retrying));
+            return {
+              id: item.unique_id,
+              next: {
+                ...item,
+                status: nextStatus,
+                url: result.data.url ?? item.url,
+                message: nextStatus === "completed" ? (result.data.message ?? "") : (result.data.message || item.message),
+                progress: result.data.progress ?? item.progress,
+                progressMessage: result.data.progress_message ?? item.progressMessage,
+                songsDone: result.data.songs_done,
+                songsTotal: result.data.songs_total,
+                songsRunning: result.data.songs_running,
+                etaSeconds: result.data.eta_seconds,
+                etaReceivedAt: Date.now(),
+                title: result.data.title ?? item.title,
+                // For completed jobs the server reads failed-songs.txt from the ZIP even after a restart.
+                failedTracks:
+                  nextStatus === "completed"
+                    ? result.data.failed_tracks
+                    : (result.data.failed_tracks ?? item.failedTracks),
+                isRetrying: retryingNow,
+                retryResults: retryingNow ? (result.data.retry_results ?? item.retryResults) : undefined,
+                retrySummary: nextStatus === "completed" ? (result.data.retry_summary ?? item.retrySummary) : undefined,
+                queuePosition: nextStatus === "queued" ? result.data.position ?? item.queuePosition : undefined,
+              },
+            };
+          } catch {
+            return { id: item.unique_id, next: item };
           }
-          continue;
+        })
+      );
+
+      const updates = new Map(results.map((entry) => [entry.id, entry.next]));
+      updateRequests((current) => {
+        const merged: DownloadRequest[] = [];
+        for (const item of current) {
+          if (!updates.has(item.unique_id)) {
+            merged.push(item);
+            continue;
+          }
+          const updated = updates.get(item.unique_id);
+          if (updated) {
+            merged.push(updated);
+          }
         }
-        const nextStatus = (result.data.status as RequestStatus) || item.status;
-        const retryingNow = nextStatus === "retrying" || (nextStatus === "queued" && Boolean(result.data.retrying));
-        refreshed.push({
-          ...item,
-          status: nextStatus,
-          url: result.data.url ?? item.url,
-          message: result.data.message || item.message,
-          progress: result.data.progress ?? item.progress,
-          progressMessage: result.data.progress_message ?? item.progressMessage,
-          songsDone: result.data.songs_done,
-          songsTotal: result.data.songs_total,
-          songsRunning: result.data.songs_running,
-          etaSeconds: result.data.eta_seconds,
-          etaReceivedAt: Date.now(),
-          title: result.data.title ?? item.title,
-          // For completed jobs the server reads failed-songs.txt from the ZIP even after a restart.
-          failedTracks: nextStatus === "completed" ? result.data.failed_tracks : (result.data.failed_tracks ?? item.failedTracks),
-          isRetrying: retryingNow,
-          retryResults: retryingNow ? (result.data.retry_results ?? item.retryResults) : undefined,
-          retrySummary: nextStatus === "completed" ? (result.data.retry_summary ?? item.retrySummary) : undefined,
-          queuePosition: nextStatus === "queued" ? result.data.position ?? item.queuePosition : undefined,
-        });
-      } catch {
-        refreshed.push(item);
-      }
+        return merged;
+      });
+    } finally {
+      refreshInFlightRef.current = false;
     }
-    const sorted = sortRequests(refreshed);
-    setRequests(sorted);
-    persistRequests(sorted);
-  }, []);
+  }, [updateRequests]);
 
   const hasActiveRequests = useMemo(
-    () => requests.some((item) => item.status === "pending" || item.status === "queued" || item.status === "retrying"),
+    () => requests.some(isActiveRequest),
     [requests]
   );
 
   useEffect(() => {
-    refreshStored();
+    void refreshStored(false);
   }, [refreshStored]);
 
   useEffect(() => {
-    if (!hasActiveRequests && (socketConnected || requests.length === 0)) {
+    if (!hasActiveRequests) {
       return undefined;
     }
     const intervalMs = socketConnected ? ACTIVE_POLL_MS : DISCONNECTED_POLL_MS;
     const timer = window.setInterval(() => {
-      void refreshStored();
+      void refreshStored(true);
     }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [hasActiveRequests, refreshStored, requests.length, socketConnected]);
+  }, [hasActiveRequests, refreshStored, socketConnected]);
 
   useEffect(() => {
     const socket: Socket = io({
@@ -278,7 +338,7 @@ export function DownloadsProvider({ children }: { children: ReactNode }) {
 
     socket.on("connect", () => {
       setSocketConnected(true);
-      refreshStored();
+      void refreshStored(false);
     });
 
     socket.on("disconnect", () => {
@@ -314,32 +374,34 @@ export function DownloadsProvider({ children }: { children: ReactNode }) {
     });
 
     socket.on("download_progress", (data: ProgressEvent) => {
-      updateRequests((current) =>
-        current.map((item) => {
-          if (item.unique_id !== data.unique_id) {
-            return item;
-          }
-          const retryingNow = Boolean(data.retrying) || item.status === "retrying" || Boolean(item.isRetrying);
-          if (!retryingNow && item.status !== "pending" && item.status !== "queued") {
-            return item;
-          }
-          return {
-            ...item,
-            status: retryingNow ? "retrying" : "pending",
-            isRetrying: retryingNow,
-            queuePosition: undefined,
-            progress: data.progress ?? item.progress,
-            progressMessage: data.message || item.progressMessage,
-            // The server sends these with every update that has them, so a
-            // missing field means the value no longer applies.
-            songsDone: data.songs_done,
-            songsTotal: data.songs_total,
-            songsRunning: data.songs_running,
-            etaSeconds: data.eta_seconds,
-            etaReceivedAt: Date.now(),
-            retryResults: data.retry_results ?? (retryingNow ? item.retryResults : undefined),
-          };
-        })
+      updateRequests(
+        (current) =>
+          current.map((item) => {
+            if (item.unique_id !== data.unique_id) {
+              return item;
+            }
+            const retryingNow = Boolean(data.retrying) || item.status === "retrying" || Boolean(item.isRetrying);
+            if (!retryingNow && item.status !== "pending" && item.status !== "queued") {
+              return item;
+            }
+            return {
+              ...item,
+              status: retryingNow ? "retrying" : "pending",
+              isRetrying: retryingNow,
+              queuePosition: undefined,
+              progress: data.progress ?? item.progress,
+              progressMessage: data.message || item.progressMessage,
+              // The server sends these with every update that has them, so a
+              // missing field means the value no longer applies.
+              songsDone: data.songs_done,
+              songsTotal: data.songs_total,
+              songsRunning: data.songs_running,
+              etaSeconds: data.eta_seconds,
+              etaReceivedAt: Date.now(),
+              retryResults: data.retry_results ?? (retryingNow ? item.retryResults : undefined),
+            };
+          }),
+        { throttlePersist: true, skipSort: true }
       );
     });
 
@@ -409,6 +471,9 @@ export function DownloadsProvider({ children }: { children: ReactNode }) {
       (data: {
         unique_id: string;
         url: string;
+        message?: string;
+        partial?: boolean;
+        timeout_reason?: string;
         failed_tracks?: FailedTrack[];
         title?: string;
         retry_summary?: RetrySummary;
@@ -422,7 +487,7 @@ export function DownloadsProvider({ children }: { children: ReactNode }) {
                   ...item,
                   status: "completed",
                   url: data.url,
-                  message: "",
+                  message: data.message ?? "",
                   isRetrying: false,
                   queuePosition: undefined,
                   progress: undefined,
@@ -572,6 +637,7 @@ export function DownloadsProvider({ children }: { children: ReactNode }) {
   }, [updateRequests]);
 
   const clearRequests = useCallback(() => {
+    persisterRef.current.cancel();
     setRequests((current) => {
       for (const item of current) {
         if (item.status === "queued" || item.status === "pending" || item.status === "retrying") {

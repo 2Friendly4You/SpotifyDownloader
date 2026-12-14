@@ -458,8 +458,8 @@ def test_fallback_bot_block_upgrades_generic_primary_reason():
 
 
 def test_ytdlp_and_thread_config_helpers():
-    assert spotdl_threads({}) == 2
-    assert spotdl_threads({"SPOTDL_THREADS": "4"}) == 4
+    assert spotdl_threads({}) == 4
+    assert spotdl_threads({"SPOTDL_THREADS": "2"}) == 2
     assert spotdl_threads({"SPOTDL_THREADS": "0"}) == 1
 
     env_with_pot = {

@@ -19,12 +19,15 @@ MUSIC_DIR = os.environ.get(
 )
 SEARCHES_FILE = os.environ.get('SEARCHES_FILE', 'searches.json')
 
-# Pending downloads used to expire via a one-hour Redis TTL. Keep that limit so a
-# hung worker cannot hold a concurrency slot until the process restarts.
-PENDING_TTL_SECONDS = int(os.environ.get('PENDING_TTL_SECONDS', 3600))
+# Progress-based idle timeout and hard runtime ceiling for running jobs.
+# PENDING_TTL_SECONDS is kept as a backwards-compatible alias for JOB_IDLE_TIMEOUT_SECONDS.
+DEFAULT_JOB_IDLE_TIMEOUT_SECONDS = 3600.0
+DEFAULT_JOB_MAX_RUNTIME_SECONDS = 28800.0
+DEFAULT_JOB_TIMEOUT_GRACE_SECONDS = 15.0
+PENDING_TTL_SECONDS = int(os.environ.get('PENDING_TTL_SECONDS', int(DEFAULT_JOB_IDLE_TIMEOUT_SECONDS)))
 
 VALID_AUDIO_PROVIDERS = {'youtube-music', 'youtube', 'soundcloud', 'bandcamp', 'piped', 'yt-dlp'}
-VALID_LYRICS_PROVIDERS = {'musixmatch', 'genius', 'azlyrics', 'synced'}
+VALID_LYRICS_PROVIDERS = {'none', 'musixmatch', 'genius', 'azlyrics', 'synced'}
 VALID_OUTPUT_FORMATS = {'mp3', 'm4a', 'wav', 'flac', 'ogg', 'opus'}
 
 
@@ -40,7 +43,15 @@ def load_queue_limit():
     return max(0, parsed)
 
 
-DEFAULT_SPOTDL_THREADS = 2
+DEFAULT_SPOTDL_THREADS = 4
+DEFAULT_METADATA_THREADS = 4
+DEFAULT_SPOTIFY_CACHE_TTL_SECONDS = 3600.0
+DEFAULT_MAX_CONCURRENT_YOUTUBE_DOWNLOADS = 4
+DEFAULT_YOUTUBE_THROTTLE_MAX_DELAY = 30.0
+DEFAULT_YOUTUBE_THROTTLE_RECOVERY_SUCCESSES = 5
+DEFAULT_YOUTUBE_THROTTLE_RECOVERY_SECONDS = 120.0
+DEFAULT_SOUNDCLOUD_ALBUM_LOOKUP_LIMIT = 0
+DEFAULT_LYRICS_TIMEOUT_SECONDS = 5.0
 DEFAULT_YTDLP_SLEEP_REQUESTS = 1.0
 DEFAULT_YTDLP_RETRIES = 3
 DEFAULT_YTDLP_SOCKET_TIMEOUT = 30.0
@@ -70,6 +81,91 @@ def spotdl_threads(env=None):
     """Number of parallel track downloads inside one spotDL job."""
     env = os.environ if env is None else env
     return _env_int(env, 'SPOTDL_THREADS', DEFAULT_SPOTDL_THREADS, minimum=1)
+
+
+def metadata_threads(env=None):
+    """Number of parallel Spotify metadata lookups inside one playlist job."""
+    env = os.environ if env is None else env
+    return _env_int(env, 'METADATA_THREADS', DEFAULT_METADATA_THREADS, minimum=1)
+
+
+def spotify_cache_ttl_seconds(env=None):
+    """TTL in seconds for cached Spotify web-player hashes and metadata lookups."""
+    env = os.environ if env is None else env
+    return _env_float(env, 'SPOTIFY_CACHE_TTL_SECONDS', DEFAULT_SPOTIFY_CACHE_TTL_SECONDS, minimum=0.0)
+
+
+def nginx_accel_redirect_prefix(env=None):
+    """Internal nginx prefix for X-Accel-Redirect ZIP delivery, or empty when disabled."""
+    env = os.environ if env is None else env
+    raw = (env.get('NGINX_ACCEL_REDIRECT_PREFIX') or '').strip().rstrip('/')
+    if not raw:
+        return ''
+    return raw if raw.startswith('/') else f'/{raw}'
+
+
+def soundcloud_album_lookup_limit(env=None):
+    """Max SoundCloud search hits for which extra album lookups are performed."""
+    env = os.environ if env is None else env
+    return _env_int(env, 'SOUNDCLOUD_ALBUM_LOOKUP_LIMIT', DEFAULT_SOUNDCLOUD_ALBUM_LOOKUP_LIMIT, minimum=0)
+
+
+def lyrics_timeout_seconds(env=None):
+    """Max seconds to wait for optional lyrics lookup per song."""
+    env = os.environ if env is None else env
+    return _env_float(env, 'LYRICS_TIMEOUT_SECONDS', DEFAULT_LYRICS_TIMEOUT_SECONDS, minimum=0.0)
+
+
+def max_concurrent_youtube_downloads(env=None):
+    """Global cap on concurrent YouTube extractions/downloads across all jobs."""
+    env = os.environ if env is None else env
+    return _env_int(env, 'MAX_CONCURRENT_YOUTUBE_DOWNLOADS', DEFAULT_MAX_CONCURRENT_YOUTUBE_DOWNLOADS, minimum=1)
+
+
+def youtube_throttle_max_delay(env=None):
+    """Upper cap in seconds for AIMD adaptive YouTube request delay."""
+    env = os.environ if env is None else env
+    return _env_float(env, 'YOUTUBE_THROTTLE_MAX_DELAY', DEFAULT_YOUTUBE_THROTTLE_MAX_DELAY, minimum=0.0)
+
+
+def youtube_throttle_recovery_successes(env=None):
+    """Consecutive YouTube successes required before stepping AIMD throttle back."""
+    env = os.environ if env is None else env
+    return _env_int(env, 'YOUTUBE_THROTTLE_RECOVERY_SUCCESSES', DEFAULT_YOUTUBE_THROTTLE_RECOVERY_SUCCESSES, minimum=1)
+
+
+def youtube_throttle_recovery_seconds(env=None):
+    """Seconds without a YouTube block before stepping AIMD throttle back."""
+    env = os.environ if env is None else env
+    return _env_float(env, 'YOUTUBE_THROTTLE_RECOVERY_SECONDS', DEFAULT_YOUTUBE_THROTTLE_RECOVERY_SECONDS, minimum=1.0)
+
+
+def job_idle_timeout_seconds(env=None):
+    """Seconds without meaningful progress before a running job times out.
+
+    Falls back to the legacy ``PENDING_TTL_SECONDS`` variable when
+    ``JOB_IDLE_TIMEOUT_SECONDS`` is unset.
+    """
+    env = os.environ if env is None else env
+    raw = env.get('JOB_IDLE_TIMEOUT_SECONDS')
+    if raw is not None and str(raw).strip() != '':
+        return _env_float(env, 'JOB_IDLE_TIMEOUT_SECONDS', DEFAULT_JOB_IDLE_TIMEOUT_SECONDS, minimum=0.1)
+    legacy = env.get('PENDING_TTL_SECONDS')
+    if legacy is not None and str(legacy).strip() != '':
+        return _env_float(env, 'PENDING_TTL_SECONDS', DEFAULT_JOB_IDLE_TIMEOUT_SECONDS, minimum=0.1)
+    return DEFAULT_JOB_IDLE_TIMEOUT_SECONDS
+
+
+def job_max_runtime_seconds(env=None):
+    """Hard ceiling in seconds from a job's real start regardless of progress."""
+    env = os.environ if env is None else env
+    return _env_float(env, 'JOB_MAX_RUNTIME_SECONDS', DEFAULT_JOB_MAX_RUNTIME_SECONDS, minimum=0.1)
+
+
+def job_timeout_grace_seconds(env=None):
+    """Grace period in seconds for a timed-out worker thread to finish partial-ZIP rescue."""
+    env = os.environ if env is None else env
+    return _env_float(env, 'JOB_TIMEOUT_GRACE_SECONDS', DEFAULT_JOB_TIMEOUT_GRACE_SECONDS, minimum=0.0)
 
 
 def ytdlp_pot_provider_url(env=None):

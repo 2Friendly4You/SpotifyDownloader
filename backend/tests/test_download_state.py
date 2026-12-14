@@ -82,7 +82,8 @@ def test_timed_out_job_frees_its_slot_for_the_queue(monkeypatch):
     timed_out, promoted = state.expire_stale()
     assert timed_out == ["a"]
     assert [item["unique_id"] for item in promoted] == ["b"]
-    assert state.lookup("a") == ("failed", "Download timed out.")
+    assert state.lookup("a") == ("failed", "Download timed out due to inactivity.")
+    assert state.timeout_reason("a") == "idle_timeout"
     assert state.lookup("b") == ("pending", None)
 
 

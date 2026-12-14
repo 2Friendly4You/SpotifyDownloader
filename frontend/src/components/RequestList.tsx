@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import styles from "./RequestList.module.css";
 import { RequestComponent } from "./RequestComponent";
@@ -11,6 +11,8 @@ function Requests() {
   const { t } = useTranslation();
   const { requests, clearRequests, removeRequest } = useDownloads();
   const { alertState, showAlert, hideAlert, confirmAction } = useAlert();
+  const requestsRef = useRef(requests);
+  requestsRef.current = requests;
 
   // Picks the dialog buttons: "OK/Abbrechen" is ambiguous when the question itself is "abbrechen?".
   const [cancellingKind, setCancellingKind] = useState<"none" | "download" | "retry">("none");
@@ -20,8 +22,8 @@ function Requests() {
     showAlert(t("Alert.deleteRequests"), t("Alert.deleteRequestsMessage"));
   };
 
-  const handleCloseRequest = (uniqueId: string) => {
-    const request = requests.find((item) => item.unique_id === uniqueId);
+  const handleCloseRequest = useCallback((uniqueId: string) => {
+    const request = requestsRef.current.find((item) => item.unique_id === uniqueId);
     if (request && isRetryActive(request)) {
       setCancellingKind("retry");
       showAlert(
@@ -38,7 +40,7 @@ function Requests() {
       t(active ? "Alert.cancelRequestMessage" : "Alert.deleteRequestMessage", { title: request ? requestName(request) : "" }),
       uniqueId
     );
-  };
+  }, [showAlert, t]);
 
   const handleConfirmAction = () => {
     if (alertState.requestId !== null) {
@@ -61,7 +63,7 @@ function Requests() {
           <li key={request.unique_id} id={`request-${request.unique_id}`}>
             <RequestComponent
               request={request}
-              handleClose={() => handleCloseRequest(request.unique_id)}
+              onClose={handleCloseRequest}
             />
           </li>
         ))}
