@@ -774,6 +774,25 @@ function AdminPage() {
               spotDL {health.versions.spotdl ?? "?"} · yt-dlp {health.versions.yt_dlp ?? "?"} · Python {health.versions.python}
             </dd>
           </div>
+          {health.youtube_throttle && (
+            <div className={styles.wideFact}>
+              <dt>{t("Admin.health.youtubeThrottle")}</dt>
+              <dd className={health.youtube_throttle.throttled ? styles.bad : styles.ok}>
+                {t(
+                  health.youtube_throttle.throttled
+                    ? "Admin.health.youtubeThrottleActive"
+                    : "Admin.health.youtubeThrottleNormal",
+                  {
+                    inFlight: health.youtube_throttle.in_flight,
+                    concurrency: health.youtube_throttle.current_concurrency,
+                    baseConcurrency: health.youtube_throttle.base_concurrency,
+                    delay: health.youtube_throttle.current_delay_seconds,
+                    blocks: health.youtube_throttle.total_blocks,
+                  }
+                )}
+              </dd>
+            </div>
+          )}
           {healthItems.map(([label, ok]) => (
             <div key={label}>
               <dt>{label}</dt>

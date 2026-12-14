@@ -129,3 +129,14 @@ test("sanitizes invalid values before saving to storage", () => {
     outputFormat: "m4a",
   });
 });
+
+test("supports disabling lyrics with 'none' and persists it cleanly", () => {
+  const storage = createMemoryStorage();
+  assert.equal(DEFAULT_DOWNLOAD_SETTINGS.lyricsFormat, "none");
+  assert.equal(saveDownloadSettings({ lyricsFormat: "none", outputFormat: "opus" }, storage), true);
+  assert.deepEqual(loadDownloadSettings(storage), {
+    audioFormat: DEFAULT_DOWNLOAD_SETTINGS.audioFormat,
+    lyricsFormat: "none",
+    outputFormat: "opus",
+  });
+});

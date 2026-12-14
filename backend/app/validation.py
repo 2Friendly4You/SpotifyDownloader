@@ -33,8 +33,9 @@ def validate_input(input_string):
 
 
 def validate_format_options(audio_format, lyrics_format, output_format):
+    lyrics_ok = lyrics_format in (None, '') or lyrics_format in VALID_LYRICS_PROVIDERS
     return (
         audio_format in VALID_AUDIO_PROVIDERS and
-        lyrics_format in VALID_LYRICS_PROVIDERS and
+        lyrics_ok and
         output_format in VALID_OUTPUT_FORMATS
     )

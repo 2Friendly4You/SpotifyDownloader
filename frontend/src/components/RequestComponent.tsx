@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import styles from "./RequestComponent.module.css";
 import type { DownloadRequest, RetryTrackResult } from "./Types";
@@ -72,12 +72,12 @@ function RetryResultsList({ results, defaultOpen }: { results: RetryTrackResult[
   );
 }
 
-function RequestComponent({
+const RequestComponent = memo(function RequestComponent({
   request,
-  handleClose,
+  onClose,
 }: {
   request: DownloadRequest;
-  handleClose: () => void;
+  onClose: (uniqueId: string) => void;
 }) {
   const { startFileDownload, retryRequest, retryFailedTracks, retryingRequestIds } = useDownloads();
   const { t, i18n } = useTranslation();
@@ -178,7 +178,7 @@ function RequestComponent({
         <button
           type="button"
           className={styles.closeButton}
-          onClick={handleClose}
+          onClick={() => onClose(request.unique_id)}
           aria-label={closeLabel}
           title={closeLabel}
         >
@@ -279,6 +279,6 @@ function RequestComponent({
       )}
     </div>
   );
-}
+});
 
 export { RequestComponent };

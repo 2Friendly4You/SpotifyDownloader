@@ -18,9 +18,11 @@ COPY cleanup_service.py wsgi.py run.py ./
 RUN mkdir -p /var/www/SpotifyDownloader
 
 ENV PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1
+    PYTHONDONTWRITEBYTECODE=1 \
+    GUNICORN_THREADS=64
 
 EXPOSE 5000
 
 # Keep --workers 1 so download state and cleanup stay in one process.
-CMD ["gunicorn", "--worker-class", "gthread", "--workers", "1", "--threads", "8", "--bind", "0.0.0.0:5000", "wsgi:app"]
+# Use sh -c so GUNICORN_THREADS can be configured via .env / docker-compose.
+CMD ["sh", "-c", "exec gunicorn --worker-class gthread --workers 1 --threads \"${GUNICORN_THREADS:-64}\" --bind 0.0.0.0:5000 wsgi:app"]

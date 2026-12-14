@@ -10,7 +10,6 @@ import time
 import zipfile
 
 import yt_dlp
-from spotdl.download.downloader import Downloader
 from spotdl.download.progress_handler import ProgressHandler
 from spotdl.types.song import Song
 from spotdl.utils.config import SPOTIFY_OPTIONS
@@ -22,9 +21,17 @@ from cleanup_service import get_directory_size
 
 from app import cancellation, history
 from app.cancellation import JobCancelled
-from app.config import MUSIC_DIR, spotdl_threads, ytdlp_cli_args, ytdlp_python_opts
+from app.config import (
+    DEFAULT_METADATA_THREADS,
+    MUSIC_DIR,
+    metadata_threads,
+    spotdl_threads,
+    ytdlp_cli_args,
+    ytdlp_python_opts,
+)
 from app.extensions import socketio
 from app.progress import EtaEstimator, SongProgress, ThroughputEta, round_eta
+from app.providers import AppDownloader as Downloader
 from app.retries import (
     FAILED_TRACKS_FILE,
     MAX_FAILED_TRACKS,
@@ -39,10 +46,13 @@ from app.retries import (
     retry_backoff_delay,
     retry_delay,
     retry_plan,
+    should_skip_provider_for_reason,
     use_provider,
 )
+from app.spotify_cache import install_spotify_cache
 from app.state import PROGRESS_DETAIL_KEYS, download_state
 from app.titles import clean_title, read_zip_title, spotify_kind, title_from_songs, write_zip_title
+from app.youtube_throttle import youtube_throttle
 
 _spotify_init_lock = threading.Lock()
 
@@ -51,9 +61,7 @@ _spotify_init_lock = threading.Lock()
 # song's metadata, 5-95 % for the downloads and the rest for packaging.
 SEARCH_LIST_PERCENT = 1.0
 SEARCH_DONE_PERCENT = 5.0
-# Song lookups go to Spotify's web player API, which turns away bursts of
-# requests (three per song). Two at a time is gentler than the download threads.
-METADATA_THREADS = 2
+METADATA_THREADS = DEFAULT_METADATA_THREADS
 # Lookups that failed are tried again one by one after these pauses (seconds).
 METADATA_RETRY_DELAYS = (2.0, 5.0, 10.0)
 DOWNLOAD_DONE_PERCENT = 95.0
@@ -357,15 +365,40 @@ def _sleep(seconds, is_cancelled=None):
         time.sleep(min(left, 0.5))
 
 
+def song_needs_reinit(song):
+    """True when ``song`` is missing metadata that ``reinit_song`` fetches from Spotify.
+
+    Single Spotify track URLs already go through ``Song.from_url`` inside
+    ``get_simple_songs``, so reinitializing them a second time would only
+    double the Spotify API work.
+    """
+    required_attrs = (
+        'name',
+        'artists',
+        'album_name',
+        'album_id',
+        'album_artist',
+        'genres',
+        'disc_count',
+        'tracks_count',
+        'track_number',
+    )
+    for attr in required_attrs:
+        value = getattr(song, attr, None)
+        if value is None:
+            return True
+        if attr in ('name', 'artists', 'album_name', 'album_id', 'album_artist') and not value:
+            return True
+    return False
+
+
 def search_songs(downloader, search_query, on_resolved, is_cancelled=None, on_title=None):
     """spotDL's parse_query, reporting each song whose metadata is resolved.
 
     Mirrors spotdl.utils.search.parse_query (spotDL 4.6.0) so the search
-    phase can show "x/y songs" instead of a frozen bar. Lookups that fail
-    are retried one by one after METADATA_RETRY_DELAYS. A song that still
-    fails is downloaded with the playlist's own data; only a song without
-    even a title and artist is reported as failed. Songs keep the playlist
-    order.
+    phase can show "x/y songs" instead of a frozen bar. Songs that already
+    have full metadata (e.g. single track URLs) skip the redundant lookup.
+    Lookups that fail are retried one by one after METADATA_RETRY_DELAYS.
     """
     settings = downloader.settings
     simple_songs = get_simple_songs(
@@ -387,20 +420,34 @@ def search_songs(downloader, search_query, on_resolved, is_cancelled=None, on_ti
 
     resolved = [None] * total
     pending = {}
-    executor = concurrent.futures.ThreadPoolExecutor(max_workers=METADATA_THREADS)
-    try:
-        futures = {executor.submit(reinit_song, song): index for index, song in enumerate(simple_songs)}
-        for done, future in enumerate(concurrent.futures.as_completed(futures), start=1):
-            check()
-            index = futures[future]
-            try:
-                resolved[index] = future.result()
-            except Exception as exc:
-                pending[index] = exc
+    to_reinit = []
+    done = 0
+    for index, song in enumerate(simple_songs):
+        check()
+        if not song_needs_reinit(song):
+            resolved[index] = song
+            done += 1
             on_resolved(done, total)
-    finally:
-        # Do not wait for lookups that are no longer needed after a cancel.
-        executor.shutdown(wait=False, cancel_futures=True)
+        else:
+            to_reinit.append((index, song))
+
+    if to_reinit:
+        workers = min(metadata_threads(), len(to_reinit))
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+        try:
+            futures = {executor.submit(reinit_song, song): index for index, song in to_reinit}
+            for future in concurrent.futures.as_completed(futures):
+                check()
+                index = futures[future]
+                try:
+                    resolved[index] = future.result()
+                except Exception as exc:
+                    pending[index] = exc
+                done += 1
+                on_resolved(done, total)
+        finally:
+            # Do not wait for lookups that are no longer needed after a cancel.
+            executor.shutdown(wait=False, cancel_futures=True)
 
     for attempt, delay in enumerate(METADATA_RETRY_DELAYS, start=1):
         if not pending:
@@ -553,9 +600,20 @@ def download_with_retries(downloader, songs, primary, progress, sleep=time.sleep
     limit = fallback_song_limit()
     attempt = 0
     for provider in retry_plan(primary):
-        batch, skipped = (failed, []) if provider == primary else (failed[:limit], failed[limit:])
+        eligible = []
+        skipped = []
+        for song in failed:
+            if should_skip_provider_for_reason(provider, reasons.get(song.url)):
+                skipped.append(song)
+            else:
+                eligible.append(song)
+        if provider == primary:
+            batch = eligible
+        else:
+            batch, extra_skipped = eligible[:limit], eligible[limit:]
+            skipped.extend(extra_skipped)
         if not batch:
-            break
+            continue
         check_cancelled(progress.unique_id)
         attempt += 1
         _logger().info("Retrying %d failed songs with %s", len(batch), provider)
@@ -722,11 +780,36 @@ def notify_client_download_complete(unique_id, download_url, failed_tracks=None)
     socketio.emit('download_complete', payload, namespace='/')
 
 
+def _zip_compression_for(filename):
+    """Store already-compressed audio files directly; only compress text files."""
+    if str(filename).lower().endswith('.txt'):
+        return zipfile.ZIP_DEFLATED
+    return zipfile.ZIP_STORED
+
+
+def create_job_zip(zip_path, download_folder, title=None):
+    """Write ``download_folder`` into ``zip_path`` using ZIP_STORED for audio."""
+    with zipfile.ZipFile(zip_path, 'w') as zf:
+        for dirpath, dirnames, filenames in os.walk(download_folder):
+            dirnames.sort()
+            rel_dir = os.path.relpath(dirpath, download_folder)
+            for name in sorted(filenames):
+                full_path = os.path.join(dirpath, name)
+                if not os.path.isfile(full_path):
+                    continue
+                arcname = name if rel_dir == '.' else os.path.join(rel_dir, name)
+                zf.write(full_path, arcname=arcname, compress_type=_zip_compression_for(arcname))
+        cleaned = clean_title(title)
+        if cleaned:
+            zf.comment = cleaned.encode('utf-8')[:65535]
+
+
 def publish_zip(unique_id, search_query, download_folder, failed_tracks=None):
     current = download_state.get_progress(unique_id)
     report_progress(unique_id, max(current['percent'], 95), 'Packaging', force=True)
     zip_path = os.path.join(MUSIC_DIR, unique_id + ".zip")
-    shutil.make_archive(os.path.join(MUSIC_DIR, unique_id), 'zip', root_dir=download_folder)
+    title = download_state.title(unique_id)
+    create_job_zip(zip_path, download_folder, title=title)
 
     if not os.path.isfile(zip_path):
         mark_failed(unique_id, search_query, "Download failed: Archive file was not created.")
@@ -747,7 +830,6 @@ def publish_zip(unique_id, search_query, download_folder, failed_tracks=None):
         os.remove(zip_path)
         return
 
-    write_zip_title(zip_path, download_state.title(unique_id))
     history.finished(
         unique_id, 'completed', size_bytes=os.path.getsize(zip_path), songs_saved=songs_saved,
         failed_tracks=failed_tracks,
@@ -757,6 +839,7 @@ def publish_zip(unique_id, search_query, download_folder, failed_tracks=None):
 
 def ensure_spotify_client():
     with _spotify_init_lock:
+        install_spotify_cache()
         try:
             SpotifyClient()
         except SpotifyError:
@@ -766,6 +849,19 @@ def ensure_spotify_client():
                 no_cache=True,
                 max_retries=4,
             )
+
+
+def _spotdl_bitrate(output_format):
+    """Use ``disable`` for Opus so spotDL stream-copies WebM/Opus without re-encoding."""
+    if str(output_format or '').lower() == 'opus':
+        return 'disable'
+    return 'auto'
+
+
+def _spotdl_lyrics_providers(lyrics_format):
+    if not lyrics_format or str(lyrics_format).strip().lower() == 'none':
+        return []
+    return [lyrics_format]
 
 
 def run_spotdl(unique_id, search_query, audio_format, lyrics_format, output_format):
@@ -783,14 +879,16 @@ def run_spotdl(unique_id, search_query, audio_format, lyrics_format, output_form
         ensure_spotify_client()
         downloader = Downloader(settings={
             "audio_providers": [audio_format],
-            "lyrics_providers": [lyrics_format] if lyrics_format else [],
+            "lyrics_providers": _spotdl_lyrics_providers(lyrics_format),
             "format": output_format,
             "output": os.path.join(download_folder, "{artists} - {title}.{output-ext}"),
             "threads": threads,
-            "bitrate": "auto",
+            "bitrate": _spotdl_bitrate(output_format),
             "simple_tui": True,
             "yt_dlp_args": ytdlp_cli_args(),
         })
+        if hasattr(downloader, '_is_cancelled'):
+            downloader._is_cancelled = lambda: download_state.is_cancelled(unique_id)
         cancellation.register(unique_id, cancellation.loop_stopper(downloader.loop))
         check_cancelled(unique_id)
         songs, failed_tracks = search_songs(
@@ -839,6 +937,8 @@ def run_spotdl(unique_id, search_query, audio_format, lyrics_format, output_form
             cancelled = download_state.is_cancelled(unique_id)
             if cancelled:
                 cancellation.kill_job_processes(unique_id)
+            if downloader is not None and hasattr(downloader, 'shutdown_helpers'):
+                downloader.shutdown_helpers()
             if downloader is not None and not downloader.loop.is_closed():
                 downloader.loop.close()
             if os.path.exists(download_folder):
@@ -883,8 +983,13 @@ def download_from_youtube(unique_id, url, output_format):
     report_progress(unique_id, 0, 'Downloading', force=True)
 
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            ydl.download([url])
+        with youtube_throttle.slot(is_cancelled=lambda: download_state.is_cancelled(unique_id)):
+            current_delay = youtube_throttle.current_delay
+            if current_delay > 0:
+                ydl_opts['sleep_interval_requests'] = current_delay
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                ydl.download([url])
+        youtube_throttle.record_success()
 
         for file_in_dir in os.listdir(download_folder):
             if file_in_dir.endswith(('.webp', '.jpg', '.png')):
@@ -897,6 +1002,9 @@ def download_from_youtube(unique_id, url, output_format):
         pass
     except Exception as e:
         if not download_state.is_cancelled(unique_id):
+            reason = classify_error(describe_exception(e))
+            if reason in ('bot_blocked', 'rate_limited'):
+                youtube_throttle.record_block(reason)
             _logger().error(f"YouTubeDL error for {unique_id} processing {url}: {e}", exc_info=True)
             mark_failed(unique_id, url, f"YouTube download failed: {e}")
     finally:
@@ -984,7 +1092,7 @@ def merge_retry_into_zip(zip_path, retry_folder, remaining_failed, title=None):
                 if info.filename == FAILED_TRACKS_FILE:
                     continue
                 dst_info = zipfile.ZipInfo(filename=info.filename, date_time=info.date_time)
-                dst_info.compress_type = info.compress_type
+                dst_info.compress_type = _zip_compression_for(info.filename)
                 dst_info.external_attr = info.external_attr
                 with old_zf.open(info, 'r') as src, new_zf.open(dst_info, 'w') as dst:
                     shutil.copyfileobj(src, dst, 1024 * 1024)
@@ -1039,31 +1147,27 @@ def merge_retry_into_zip(zip_path, retry_folder, remaining_failed, title=None):
 
 
 def resolve_retry_songs(downloader, failed_tracks, on_track_checked=None, is_cancelled=None):
-    """Resolve spotDL Song objects for ONLY the failed tracks of a job."""
+    """Resolve spotDL Song objects for ONLY the failed tracks of a job in parallel."""
     settings = downloader.settings
-    resolved = []
-    failures = []
     total = len(failed_tracks)
+    if total == 0:
+        return [], []
 
     def check():
         if is_cancelled is not None and is_cancelled():
             raise JobCancelled()
 
-    for idx, track in enumerate(failed_tracks):
+    def resolve_one(idx, track):
         check()
         url = (track.get('url') or '').strip()
         query = url if spotify_kind(url) else (track.get('title') or '').strip()
         if not query:
-            fail = {
+            return idx, None, {
                 'title': track.get('title') or 'Unknown song',
                 'reason': 'metadata_failed',
                 'url': track.get('url'),
                 'error': 'Missing track title and URL.',
             }
-            failures.append((idx, fail))
-            if on_track_checked is not None:
-                on_track_checked(idx, done=idx + 1, total=total, failure=fail)
-            continue
 
         try:
             simple = get_simple_songs(
@@ -1074,33 +1178,30 @@ def resolve_retry_songs(downloader, failed_tracks, on_track_checked=None, is_can
                 playlist_retain_track_cover=settings.get("playlist_retain_track_cover", False),
             )
         except Exception as exc:
-            fail = {
+            err_text = describe_exception(exc)
+            reason = classify_error(err_text)
+            return idx, None, {
                 'title': track.get('title') or query,
-                'reason': classify_error(describe_exception(exc)) if classify_error(describe_exception(exc)) != 'download_failed' else 'metadata_failed',
+                'reason': reason if reason != 'download_failed' else 'metadata_failed',
                 'url': track.get('url'),
-                'error': describe_exception(exc),
+                'error': err_text,
             }
-            failures.append((idx, fail))
-            if on_track_checked is not None:
-                on_track_checked(idx, done=idx + 1, total=total, failure=fail)
-            continue
 
         if not simple:
-            fail = {
+            return idx, None, {
                 'title': track.get('title') or query,
                 'reason': 'not_found',
                 'url': track.get('url'),
                 'error': 'No matching track found on Spotify.',
             }
-            failures.append((idx, fail))
-            if on_track_checked is not None:
-                on_track_checked(idx, done=idx + 1, total=total, failure=fail)
-            continue
 
         song = simple[0]
+        if not song_needs_reinit(song):
+            return idx, song, None
+
         last_exc = None
         full_song = None
-        for attempt, delay in enumerate((0.0,) + METADATA_RETRY_DELAYS):
+        for _attempt, delay in enumerate((0.0,) + METADATA_RETRY_DELAYS):
             check()
             if delay:
                 _sleep(delay, is_cancelled)
@@ -1116,21 +1217,38 @@ def resolve_retry_songs(downloader, failed_tracks, on_track_checked=None, is_can
             if fallback is not None:
                 full_song = fallback
             else:
-                fail = {
+                return idx, None, {
                     'title': track.get('title') or query,
                     'reason': 'metadata_failed',
                     'url': track.get('url') or getattr(song, 'url', None),
                     'error': describe_exception(last_exc) if last_exc else 'Metadata unavailable.',
                 }
-                failures.append((idx, fail))
-                if on_track_checked is not None:
-                    on_track_checked(idx, done=idx + 1, total=total, failure=fail)
-                continue
 
-        resolved.append((idx, full_song))
-        if on_track_checked is not None:
-            on_track_checked(idx, done=idx + 1, total=total, failure=None)
+        return idx, full_song, None
 
+    resolved_by_idx = {}
+    failures_by_idx = {}
+    workers = min(metadata_threads(), total)
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+    try:
+        futures = {
+            executor.submit(resolve_one, idx, track): idx
+            for idx, track in enumerate(failed_tracks)
+        }
+        for done, future in enumerate(concurrent.futures.as_completed(futures), start=1):
+            check()
+            idx, full_song, failure = future.result()
+            if failure is not None:
+                failures_by_idx[idx] = failure
+            else:
+                resolved_by_idx[idx] = full_song
+            if on_track_checked is not None:
+                on_track_checked(idx, done=done, total=total, failure=failure)
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+    resolved = [(idx, resolved_by_idx[idx]) for idx in sorted(resolved_by_idx)]
+    failures = [(idx, failures_by_idx[idx]) for idx in sorted(failures_by_idx)]
     return resolved, failures
 
 
@@ -1212,14 +1330,16 @@ def run_retry_failed_tracks(unique_id, failed_tracks, audio_format, lyrics_forma
         ensure_spotify_client()
         downloader = Downloader(settings={
             "audio_providers": [audio_format],
-            "lyrics_providers": [lyrics_format] if lyrics_format else [],
+            "lyrics_providers": _spotdl_lyrics_providers(lyrics_format),
             "format": output_format,
             "output": os.path.join(retry_folder, "{artists} - {title}.{output-ext}"),
             "threads": threads,
-            "bitrate": "auto",
+            "bitrate": _spotdl_bitrate(output_format),
             "simple_tui": True,
             "yt_dlp_args": ytdlp_cli_args(),
         })
+        if hasattr(downloader, '_is_cancelled'):
+            downloader._is_cancelled = lambda: download_state.is_cancelled(unique_id)
         cancellation.register(unique_id, cancellation.loop_stopper(downloader.loop))
         check_cancelled(unique_id)
 
@@ -1391,6 +1511,8 @@ def run_retry_failed_tracks(unique_id, failed_tracks, audio_format, lyrics_forma
             cancelled = download_state.is_cancelled(unique_id)
             if cancelled:
                 cancellation.kill_job_processes(unique_id)
+            if downloader is not None and hasattr(downloader, 'shutdown_helpers'):
+                downloader.shutdown_helpers()
             if downloader is not None and not downloader.loop.is_closed():
                 downloader.loop.close()
             if os.path.exists(retry_folder):

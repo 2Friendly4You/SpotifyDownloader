@@ -23,12 +23,24 @@ from app.routes.search import search_request_log
 from app.searches import get_download_total, persist_concurrent_limit
 from app.state import download_state
 from app.titles import is_job_id
+from app.youtube_throttle import youtube_throttle
 
 admin_bp = Blueprint('admin', __name__, url_prefix='/api/admin')
 
 PROCESS_STARTED_AT = time.time()
 RECENT_JOBS = 100
 DAY = 86400
+STORAGE_CACHE_TTL_SECONDS = 15.0
+
+_storage_cache_lock = threading.Lock()
+_storage_cache = {'key': None, 'expires_at': 0.0, 'payload': None}
+
+
+def invalidate_storage_cache():
+    with _storage_cache_lock:
+        _storage_cache['key'] = None
+        _storage_cache['expires_at'] = 0.0
+        _storage_cache['payload'] = None
 
 
 def admin_required(view):
@@ -95,6 +107,21 @@ def _music_entries():
 
 
 def storage_payload():
+    active_ids = tuple(sorted(download_state.pending_ids()))
+    try:
+        dir_mtime = os.stat(MUSIC_DIR).st_mtime_ns
+    except OSError:
+        dir_mtime = None
+    cache_key = (MUSIC_DIR, dir_mtime, active_ids)
+    now = time.monotonic()
+    with _storage_cache_lock:
+        if (
+            _storage_cache['payload'] is not None
+            and _storage_cache['key'] == cache_key
+            and now < _storage_cache['expires_at']
+        ):
+            return dict(_storage_cache['payload'])
+
     zips, leftovers = _music_entries()
     payload = {
         'zip_count': len(zips),
@@ -113,6 +140,10 @@ def storage_payload():
     except OSError as e:
         current_app.logger.error("Could not read disk usage: %s", e)
         payload['error'] = 'disk_usage_unavailable'
+    with _storage_cache_lock:
+        _storage_cache['key'] = cache_key
+        _storage_cache['expires_at'] = now + STORAGE_CACHE_TTL_SECONDS
+        _storage_cache['payload'] = dict(payload)
     return payload
 
 
@@ -153,6 +184,7 @@ def health_payload():
             'yt_dlp': _version('yt-dlp'),
             'python': platform.python_version(),
         },
+        'youtube_throttle': youtube_throttle.status(),
     }
 
 
@@ -329,6 +361,7 @@ def admin_delete_job_file(unique_id):
         return jsonify({'status': 'error', 'message': 'The file is already gone.'}), 404
     freed = os.path.getsize(path)
     os.remove(path)
+    invalidate_storage_cache()
     download_state.forget(unique_id)
     history.file_deleted(unique_id)
     current_app.logger.info("Admin deleted the file of job %s", unique_id)
@@ -378,6 +411,7 @@ def admin_cleanup():
             shutil.rmtree(os.path.join(MUSIC_DIR, item['name']), ignore_errors=True)
             folders += 1
             freed += item['bytes']
+    invalidate_storage_cache()
     current_app.logger.info("Admin cleanup: %d zips, %d folders, %d bytes", deleted, folders, freed)
     return jsonify({
         'status': 'warning' if errors else 'success',
@@ -410,6 +444,7 @@ def admin_delete_zips():
                 except Exception as e:
                     error_count += 1
                     current_app.logger.error(f"Error deleting ZIP file {file_path}: {e}")
+        invalidate_storage_cache()
         current_app.logger.info("Admin deleted %d ZIP files", deleted_count)
         if error_count > 0:
             message = f'Deleted {deleted_count} ZIP files. Failed to delete {error_count} files. Check logs for details.'

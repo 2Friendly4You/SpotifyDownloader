@@ -22,6 +22,7 @@ from app.config import VALID_OUTPUT_FORMATS, ytdlp_cli_args
 # SoundCloud (which often only has 30-second Go+ previews). bandcamp is left
 # out because its search fails in spotDL 4.6.0 (KeyError 'view_count').
 DEFAULT_FALLBACK_PROVIDERS = ('youtube-music', 'youtube', 'soundcloud')
+YOUTUBE_PROVIDERS = frozenset({'youtube-music', 'youtube'})
 DEFAULT_RETRY_DELAY_SECONDS = 3.0
 MAX_RETRY_BACKOFF_SECONDS = 60.0
 # A fallback attempt can take about a minute per song (youtube search is
@@ -65,6 +66,11 @@ def retry_plan(primary, env=None):
     """The providers to try, in order, for tracks that failed the first time."""
     plan = [primary] if primary in AUDIO_PROVIDERS else []
     return plan + fallback_providers(primary, env)
+
+
+def should_skip_provider_for_reason(provider, reason):
+    """Avoid hammering YouTube again when a track was already bot-blocked there."""
+    return reason == 'bot_blocked' and provider in YOUTUBE_PROVIDERS
 
 
 def retry_delay(env=None):
@@ -264,6 +270,9 @@ def use_provider(downloader, name):
     This reuses the downloader's event loop, thread limit and settings, and
     only swaps the provider that spotDL's search and download step use.
     """
+    from app.providers import patch_spotdl_providers
+
+    patch_spotdl_providers()
     settings = downloader.settings
     settings['audio_providers'] = [name]
     yt_dlp_args = settings.get('yt_dlp_args') or ytdlp_cli_args()

@@ -176,7 +176,7 @@ function SearchFields() {
             >
               {LYRICS_PROVIDERS.map((provider) => (
                 <option key={provider.value} value={provider.value}>
-                  {provider.label}
+                  {provider.value === "none" ? t("SearchFields.lyricsNone") : provider.label}
                 </option>
               ))}
             </select>

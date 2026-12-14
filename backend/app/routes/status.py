@@ -1,8 +1,8 @@
 import os
 
-from flask import Blueprint, abort, jsonify, send_file, send_from_directory
+from flask import Blueprint, Response, abort, jsonify, send_file, send_from_directory
 
-from app.config import MUSIC_DIR
+from app.config import MUSIC_DIR, nginx_accel_redirect_prefix
 from app.retries import read_zip_failed_tracks
 from app.searches import get_download_total
 from app.state import PROGRESS_DETAIL_KEYS, download_state
@@ -29,10 +29,18 @@ def download_zip(unique_id):
     if not os.path.isfile(path):
         abort(404)
     title = download_state.title(unique_id) or read_zip_title(path)
-    response = send_file(path, mimetype='application/zip', conditional=True, max_age=0)
-    response.headers['Content-Disposition'] = content_disposition(
+    disposition = content_disposition(
         zip_download_name(title, unique_id), f'{unique_id}.zip'
     )
+    accel_prefix = nginx_accel_redirect_prefix()
+    if accel_prefix:
+        response = Response(b'', status=200, mimetype='application/zip')
+        response.headers['X-Accel-Redirect'] = f'{accel_prefix}/{unique_id}.zip'
+        response.headers['Content-Disposition'] = disposition
+        response.headers['Cache-Control'] = 'no-cache'
+        return response
+    response = send_file(path, mimetype='application/zip', conditional=True, max_age=0)
+    response.headers['Content-Disposition'] = disposition
     return response
 
 
