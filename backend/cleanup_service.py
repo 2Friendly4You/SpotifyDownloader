@@ -191,7 +191,14 @@ def run_cleanup_loop(music_dir, expire_callback=None):
             last_size_check_time = time.time()
             logger.info("Size-based cleanup check finished.")
 
-        time.sleep(60)
+        sleep_seconds = 60.0
+        try:
+            from app.config import job_idle_timeout_seconds, job_max_runtime_seconds
+            shortest_timeout = min(job_idle_timeout_seconds(), job_max_runtime_seconds())
+            sleep_seconds = min(60.0, max(1.0, shortest_timeout / 2.0))
+        except Exception:
+            pass
+        time.sleep(sleep_seconds)
 
 
 def start_cleanup_thread(music_dir, expire_callback=None):

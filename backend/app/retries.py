@@ -39,6 +39,7 @@ REASON_TEXT = {
     'download_failed': 'Download failed',
     'conversion_failed': 'Conversion failed',
     'metadata_failed': 'Metadata unavailable',
+    'timed_out': 'Timed out',
 }
 _TEXT_TO_REASON = {label.casefold(): code for code, label in REASON_TEXT.items()}
 _FAILED_LINE_RE = re.compile(

@@ -59,7 +59,11 @@ def download_counter():
 @status_bp.route('/api/status/<unique_id>', methods=['GET'])
 def check_request(unique_id):
     file_path = os.path.join(MUSIC_DIR, unique_id + ".zip")
-    if download_state.is_cancelled(unique_id) and not download_state.is_retry(unique_id):
+    if (
+        download_state.is_cancelled(unique_id)
+        and not download_state.is_retry(unique_id)
+        and not download_state.is_timed_out(unique_id)
+    ):
         # The worker may still be winding down, but for the user the job is gone.
         return jsonify({'status': 'not_found', 'message': 'Request not found or expired.'}), 404
     kind, extra = download_state.lookup(unique_id)
@@ -129,6 +133,9 @@ def check_request(unique_id):
         failed_tracks = download_state.failed_tracks(unique_id)
         if failed_tracks:
             body['failed_tracks'] = failed_tracks
+        timeout_reason = download_state.timeout_reason(unique_id)
+        if timeout_reason:
+            body['timeout_reason'] = timeout_reason
         return jsonify(_with_title(body, unique_id)), 200
 
     if kind == 'completed' or os.path.isfile(file_path):
@@ -145,6 +152,13 @@ def check_request(unique_id):
             retry_summary = download_state.retry_summary(unique_id)
             if retry_summary:
                 body['retry_summary'] = retry_summary
+            partial_msg = download_state.partial_message(unique_id)
+            timeout_reason = download_state.timeout_reason(unique_id)
+            if partial_msg:
+                body['partial'] = True
+                body['message'] = partial_msg
+            if timeout_reason:
+                body['timeout_reason'] = timeout_reason
             return jsonify(body), 200
         return jsonify({'status': 'error', 'message': 'File was marked completed but is now missing.'}), 404
 

@@ -32,7 +32,7 @@ from spotdl.utils.formatter import parse_duration
 from spotdl.utils.matching import get_best_matches
 from yt_dlp import YoutubeDL
 
-from app.config import lyrics_timeout_seconds, soundcloud_album_lookup_limit
+from app.config import lyrics_timeout_seconds, soundcloud_album_lookup_limit, ytdlp_sleep_requests
 from app.retries import classify_error, describe_exception
 from app.youtube_throttle import is_youtube_target, youtube_throttle
 
@@ -244,7 +244,9 @@ class FastYouTube(YouTube):
             "skip_download": True,
             "extract_flat": "in_playlist",
         }
-        delay = youtube_throttle.current_delay
+        # Keep yt-dlp's non-cancellable internal per-request sleep short; the full
+        # adaptive AIMD pause is enforced cancellably inside youtube_throttle.slot().
+        delay = min(youtube_throttle.current_delay, max(ytdlp_sleep_requests(), 2.0))
         if delay > 0:
             search_opts["sleep_interval_requests"] = delay
 
@@ -476,7 +478,7 @@ def patch_spotdl_providers():
                 return orig_get_download_metadata(self, url, download=download)
 
             with youtube_throttle.slot(is_cancelled=get_current_cancel_check()):
-                delay = youtube_throttle.current_delay
+                delay = min(youtube_throttle.current_delay, max(ytdlp_sleep_requests(), 2.0))
                 if delay > 0:
                     self.audio_handler.params['sleep_interval_requests'] = delay
                 try:
