@@ -5,6 +5,12 @@ import { useNotification } from "./components/Notification";
 import i18n from "./i18n";
 import { normalizeQuery, requestName } from "./requestName";
 import type { DownloadRequest, FailedTrack, RequestStatus, SearchPayload } from "./components/Types";
+import {
+  loadDownloadSettings,
+  sanitizeDownloadSettings,
+  saveDownloadSettings,
+  type DownloadSettings,
+} from "./downloadSettings";
 import { serverMessage } from "./serverMessages";
 
 const STORAGE_KEY = "userDownloads";
@@ -58,6 +64,8 @@ function cancelOnServer(uniqueId: string) {
 type DownloadsContextValue = {
   requests: DownloadRequest[];
   downloadCount: number;
+  downloadSettings: DownloadSettings;
+  updateDownloadSettings: (patch: Partial<DownloadSettings>) => void;
   submitSearch: (payload: SearchPayload) => Promise<boolean>;
   removeRequest: (uniqueId: string) => void;
   clearRequests: () => void;
@@ -105,7 +113,16 @@ export function DownloadsProvider({ children }: { children: ReactNode }) {
   const { notify } = useNotification();
   const [requests, setRequests] = useState<DownloadRequest[]>(() => loadStoredRequests());
   const [downloadCount, setDownloadCount] = useState(0);
+  const [downloadSettings, setDownloadSettings] = useState<DownloadSettings>(() => loadDownloadSettings());
   const [socketConnected, setSocketConnected] = useState(false);
+
+  const updateDownloadSettings = useCallback((patch: Partial<DownloadSettings>) => {
+    setDownloadSettings((current) => {
+      const next = sanitizeDownloadSettings({ ...current, ...patch }, current);
+      saveDownloadSettings(next);
+      return next;
+    });
+  }, []);
 
   const updateRequests = useCallback((updater: (current: DownloadRequest[]) => DownloadRequest[]) => {
     setRequests((current) => {
@@ -469,13 +486,15 @@ export function DownloadsProvider({ children }: { children: ReactNode }) {
     () => ({
       requests,
       downloadCount,
+      downloadSettings,
+      updateDownloadSettings,
       submitSearch,
       removeRequest,
       clearRequests,
       retryRequest,
       startFileDownload,
     }),
-    [clearRequests, downloadCount, removeRequest, requests, retryRequest, startFileDownload, submitSearch]
+    [clearRequests, downloadCount, downloadSettings, removeRequest, requests, retryRequest, startFileDownload, submitSearch, updateDownloadSettings]
   );
 
   return <DownloadsContext.Provider value={value}>{children}</DownloadsContext.Provider>;
